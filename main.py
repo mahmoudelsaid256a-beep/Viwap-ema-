@@ -1,94 +1,43 @@
 """
-EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED
---------------------------------------------
-Same entry logic as before:
+EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v3 (fixes applied)
+-------------------------------------------------------------------------
+Same core entry logic as before, PLUS three fixes:
 
-  READINESS (gate, not an alert by itself):
-    - EMA9 vs EMA13 relative position must agree on BOTH 15m and 1h
+  FIX 1 — Readiness persistence (kills sideways flip-flop noise):
+    Readiness (EMA9 vs EMA13 agreement between the two entry TFs) must now
+    hold in the SAME direction for READINESS_MIN_PERSIST consecutive CLOSED
+    candles on BOTH TFs before an entry can fire — not just be true on the
+    single candle where the VWAP cross happens. A readiness that just flipped
+    (i.e. flip-flopping inside a sideways range) no longer qualifies.
 
-  ENTRY (the actual signal sent to Telegram):
-    - 15m entry: EMA13 crosses the Session VWAP on the 15m chart
-    - 1h  entry: EMA9  crosses the Session VWAP on the 1h chart
-    - Direction of the VWAP cross must match the readiness direction
+  FIX 2 — VWAP data-gap alerting:
+    If the Session VWAP (per entry TF) or the Monthly VWAP comes back as
+    None/unavailable for VWAP_GAP_ALERT_THRESHOLD consecutive CLOSED candles
+    in a row, the bot now sends an explicit Telegram warning ("VWAP data gap")
+    instead of staying silent the same way it would for "no signal this
+    candle". It also sends a one-time "recovered" message once data resumes.
+    Counting is de-duplicated by candle timestamp so it can't over-count
+    from repeated polling of the same still-open candle.
 
-  Mandatory noise filters (unchanged):
-    - ATR Volatility Gate, Cooldown, Volume filter (off by default)
+  FIX 3 — Case 2 (Monthly VWAP sweep/reclaim) window widened:
+    Previously the EMA13 x Session VWAP confirmation had to land on the EXACT
+    same candle as the Monthly VWAP sweep/reclaim candle — that's overly
+    strict and made this STRONG signal fire very rarely. Now the EMA13 x
+    Session VWAP cross is allowed to confirm up to MVWAP_RECLAIM_MAX_OFFSET
+    candles AFTER the sweep/reclaim candle (same direction), not just on it.
+    The signal fires on the candle where the confirming cross actually
+    happens, so it still only fires once per setup.
+
+Everything else (Diamond kill-zone sweep, dual-listing filter, hardening /
+auto-restart, Cairo kill-zone timing) is unchanged from the previous build.
 
 SIGNAL STRENGTH TIERS:
-    STRONG  -> Diamond (Liquidity Sweep), Monthly VWAP Cross
+    STRONG  -> Diamond (Liquidity Sweep), Monthly VWAP Cross, Monthly VWAP Reclaim
     MEDIUM  -> Session VWAP / EMA entry
 
-MAIN TIMEFRAME: 1h, for everything in this bot EXCEPT the Asia/London
-kill-zone liquidity hunt below, which is the only component that stays on 15m
-(a kill-zone wick sweep is a fast, low-timeframe pattern by nature — running
-it on 1h would miss it, since the whole kill zone window is only 2 hours).
-
-DIAMOND LIQUIDITY-SWEEP — 2 CASES (either firing sends a STRONG alert):
-    Case 1 (15m, the one 15m exception): sweep of the Asia session high/low
-        during the London kill zone, or sweep of the London session
-        high/low during the NY AM kill zone. Confirmed on the last CLOSED
-        15m candle.
-    Case 2 (1h main timeframe): price wicks through the monthly VWAP and
-        the candle closes back on the other side of it (sweep/rejection +
-        reclaim), AND EMA13 crosses the Session VWAP in the same direction.
-        Confirmed on the last CLOSED 1h candle for both legs.
-
-TIMEZONE FOR KILL ZONES (FIXED):
-  - All kill-zone / session-range hour checks (Asia range, London kill
-    zone, London range used as the NY AM reference, NY AM kill zone) are
-    now evaluated in Africa/Cairo local time (UTC+2, fixed — Egypt has not
-    observed DST since 2016), not UTC.
-  - Previously the hour comparison used the candle's UTC hour directly
-    against constants, which — depending on how those constants were set —
-    could fire the Diamond kill-zone sweep check up to 2 hours later than
-    intended relative to Cairo wall-clock time. Now the timestamp is
-    converted to Cairo time FIRST, and the constants below are plain Cairo
-    clock hours:
-        Asia range:      00:00–08:00 Cairo
-        London kill zone: 10:00–12:00 Cairo
-        (London range used as NY AM reference): 10:00–16:00 Cairo
-        NY AM kill zone:  16:00–18:00 Cairo
-  - This only affects the Diamond/liquidity-sweep kill-zone gating. Session
-    VWAP (daily reset) and Monthly VWAP (month reset) still reset at UTC
-    midnight/month-start, since those are exchange-session conventions, not
-    the kill-zone timing you asked about. Say the word if you want those
-    shifted to Cairo midnight too.
-
-DUAL-LISTING FILTER:
-  - Symbols are only monitored if their BASE ASSET exists as a USDT-margined
-    perpetual on BOTH MEXC and Binance. This removes MEXC-only synthetic/index
-    products (e.g. SPX500USDT-style index perps, tokenized-stock perps like
-    SOXL/SKHYNIXSTOCK) that you can't actually trade the same way on Binance,
-    since you only trade USDT pairs.
-  - Matching is done on the normalized base asset (e.g. "BTC"), not the exact
-    symbol string — exchanges sometimes prefix the same coin differently
-    (Binance's "1000PEPE" vs MEXC's "PEPE"), and matching full symbol
-    strings would wrongly exclude coins that are genuinely listed on both.
-  - If the Binance cross-check itself fails to fetch (network issue), the
-    bot NEVER falls back to the unfiltered MEXC list (that would let
-    synthetic/index/tokenized-stock products like SOXL or SKHYNIXSTOCK slip
-    through unfiltered). Instead it reuses the last known GOOD (already
-    filtered) symbol list, or returns an empty list for that cycle if no
-    filtered list exists yet — it never trades on unfiltered data.
-
-HARDENING (no logic changes to the signals themselves):
-  - Every per-symbol check is wrapped individually — one symbol's exception
-    never stops the other symbols from being checked in the same loop.
-  - get_top_usdt_symbols() has retries + falls back to the last known good
-    (filtered) symbol list if the exchange call or the Binance cross-check
-    fails, instead of crashing or trading unfiltered.
-  - refresh_htf_cache() is wrapped per-symbol too.
-  - The entire main loop body is wrapped in try/except: any unexpected error
-    is logged (and optionally sent to Telegram) and the loop continues on
-    the next cycle instead of dying.
-  - main() itself is wrapped in an outer auto-restart loop: if something
-    truly fatal happens before the main loop even starts, the process waits
-    a few seconds and restarts itself instead of exiting and waiting on
-    Railway's own restart policy.
-
-No approach can guarantee "impossible to crash" for a 24/7 network process —
-but this makes every realistic single-point failure (bad symbol, one failed
-API call, one bad candle) non-fatal to the whole bot.
+MAIN TIMEFRAME: 1h, for everything EXCEPT the Asia/London kill-zone
+liquidity hunt, which stays on 15m by design (a kill-zone wick sweep is a
+fast, low-timeframe pattern — the whole kill zone window is only 2 hours).
 """
 
 import ccxt
@@ -123,6 +72,18 @@ ATR_MULT = float(os.environ.get("ATR_MULT", "0.85"))
 
 COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES", "15"))
 
+# --- FIX 1: readiness must persist for N consecutive closed candles on
+# BOTH entry TFs, in the same direction, before an entry is allowed to fire.
+READINESS_MIN_PERSIST = int(os.environ.get("READINESS_MIN_PERSIST", "2"))
+
+# --- FIX 2: how many consecutive CLOSED candles a VWAP value can be missing
+# before the bot sends an explicit "data gap" warning (instead of silence).
+VWAP_GAP_ALERT_THRESHOLD = int(os.environ.get("VWAP_GAP_ALERT_THRESHOLD", "5"))
+
+# --- FIX 3: how many candles AFTER the Monthly VWAP sweep/reclaim candle the
+# confirming EMA13 x Session VWAP cross is still allowed to land on.
+MVWAP_RECLAIM_MAX_OFFSET = int(os.environ.get("MVWAP_RECLAIM_MAX_OFFSET", "2"))
+
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "60"))
 SYMBOL_REFRESH_HOURS = float(os.environ.get("SYMBOL_REFRESH_HOURS", "6"))
 HEARTBEAT_INTERVAL_HOURS = float(os.environ.get("HEARTBEAT_INTERVAL_HOURS", "3"))
@@ -131,18 +92,9 @@ MAX_CONSECUTIVE_FAILURES = int(os.environ.get("MAX_CONSECUTIVE_FAILURES", "5"))
 CRASH_RESTART_DELAY_SECONDS = int(os.environ.get("CRASH_RESTART_DELAY_SECONDS", "10"))
 
 # --- Timezone used for kill-zone / session-range hour checks ---
-# Egypt (Africa/Cairo) has been fixed at UTC+2 with no DST since 2016, so a
-# fixed offset is safe here (no zoneinfo/DST-table dependency needed).
 CAIRO_TZ = timezone(timedelta(hours=2))
 
 # --- Diamond (Liquidity Sweep / Judas Swing) settings --- STRONG signal
-# This is the ONLY 15m component left in the bot: Asia/London kill-zone
-# liquidity hunt. Everything else in the bot runs on the 1h main timeframe.
-
-# Case 2: Monthly VWAP sweep/rejection + reclaim, confirmed by an EMA13 x
-# Session VWAP cross in the same direction. Runs on MONTHLY_VWAP_TIMEFRAME
-# (defined below) for the sweep/reclaim, and on MVWAP_RECLAIM_ENTRY_TF for
-# the EMA13 x Session VWAP confirmation.
 ENABLE_MVWAP_RECLAIM_SIGNAL = os.environ.get("ENABLE_MVWAP_RECLAIM_SIGNAL", "true").lower() == "true"
 MVWAP_RECLAIM_COOLDOWN_MINUTES = int(os.environ.get("MVWAP_RECLAIM_COOLDOWN_MINUTES", "60"))
 MVWAP_VOL_LEN = int(os.environ.get("MVWAP_VOL_LEN", "20"))
@@ -153,11 +105,11 @@ DIAMOND_VOL_MULT = float(os.environ.get("DIAMOND_VOL_MULT", "1.3"))
 DIAMOND_VOL_LEN = int(os.environ.get("DIAMOND_VOL_LEN", "20"))
 DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "30"))
 
-# All of the following are now CAIRO LOCAL HOURS (UTC+2), not UTC:
-ASIA_START_H, ASIA_END_H = 0, 8            # Asia range: 00:00-08:00 Cairo
-LONDON_KZ_START_H, LONDON_KZ_END_H = 10, 12  # London kill zone: 10:00-12:00 Cairo
-LONDON_RANGE_END_H = 16                     # London reference range extends to 16:00 Cairo
-NY_AM_KZ_START_H, NY_AM_KZ_END_H = 16, 18   # NY AM kill zone: 16:00-18:00 Cairo
+# All of the following are CAIRO LOCAL HOURS (UTC+2), not UTC:
+ASIA_START_H, ASIA_END_H = 0, 8
+LONDON_KZ_START_H, LONDON_KZ_END_H = 10, 12
+LONDON_RANGE_END_H = 16
+NY_AM_KZ_START_H, NY_AM_KZ_END_H = 16, 18
 
 # --- Monthly VWAP Cross settings --- STRONG signal
 ENABLE_MONTHLY_VWAP_SIGNAL = os.environ.get("ENABLE_MONTHLY_VWAP_SIGNAL", "true").lower() == "true"
@@ -167,19 +119,16 @@ MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "1h")
 # ------------------------------------------------------------
 
 exchange = ccxt.mexc({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-# Used only to cross-check which symbols also exist as USDT-margined
-# perpetuals on Binance — filters out MEXC-only synthetic products
-# (index perps like SPX500USDT, tokenized-stock perps like SOXL/
-# SKHYNIXSTOCK, etc.) since you only trade USDT pairs that are actually
-# listed on both.
 binance_exchange = ccxt.binanceusdm({"enableRateLimit": True})
 
 last_signal_time = {}
 htf_cache = {}
 fail_counts = {}
-last_known_symbols = []       # fallback list if a symbol refresh fails — ALWAYS a
-                               # previously Binance-filtered list, never raw/unfiltered
-last_known_binance_symbols = None  # fallback set if a Binance cross-check fails
+last_known_symbols = []
+last_known_binance_symbols = None
+
+# --- FIX 2 state: tracks consecutive-missing-VWAP counts per (kind|tf|symbol) key
+vwap_gap_state = {}
 
 
 def load_state():
@@ -213,6 +162,30 @@ def send_telegram_message(message: str):
         print(f"[Telegram Error] {e}")
 
 
+def note_vwap_status(key: str, candle_ts, is_missing: bool):
+    """FIX 2: track consecutive CLOSED candles where a VWAP value was
+    unavailable. De-duplicated by candle timestamp so repeated polling of the
+    same still-forming candle doesn't inflate the count. Sends one warning
+    when the threshold is crossed, and one recovery message when data returns."""
+    st = vwap_gap_state.setdefault(key, {"count": 0, "alerted": False, "last_ts": None})
+    if st["last_ts"] == candle_ts:
+        return
+    st["last_ts"] = candle_ts
+    if is_missing:
+        st["count"] += 1
+        if st["count"] >= VWAP_GAP_ALERT_THRESHOLD and not st["alerted"]:
+            send_telegram_message(
+                f"⚠️ VWAP data gap: <b>{key}</b> has been missing for "
+                f"{st['count']} consecutive closed candles."
+            )
+            st["alerted"] = True
+    else:
+        if st["alerted"]:
+            send_telegram_message(f"✅ VWAP data recovered: <b>{key}</b>")
+        st["count"] = 0
+        st["alerted"] = False
+
+
 def fetch_ohlcv_safe(symbol, timeframe, limit, retries=2):
     key = f"{symbol}|{timeframe}"
     for attempt in range(retries + 1):
@@ -234,18 +207,12 @@ def fetch_ohlcv_safe(symbol, timeframe, limit, retries=2):
 
 
 def normalize_base_asset(base: str) -> str:
-    """Strip multiplier/denomination prefixes some exchanges add to the same
-    underlying coin (Binance's '1000PEPE', '1MBABYDOGE', etc.) so the same
-    coin matches across exchanges regardless of how each one names it."""
     if not base:
         return base
     return re.sub(r"^(1000000|100000|10000|1000|1M|1B)", "", base.upper())
 
 
 def get_binance_usdt_bases(retries=2):
-    """Set of normalized base assets that exist as a USDT-margined perpetual
-    on Binance. Returns None (not an empty set) on total failure, so callers
-    can tell 'fetch failed' apart from 'Binance genuinely has zero listings'."""
     global last_known_binance_symbols
     for attempt in range(retries):
         try:
@@ -271,17 +238,6 @@ def get_binance_usdt_bases(retries=2):
 
 
 def get_top_usdt_symbols(n: int, retries=3):
-    """Fetch top MEXC USDT-margined perpetual symbols with retries, then keep
-    only the ones whose BASE ASSET also exists as a USDT-margined perpetual
-    on Binance (excludes MEXC-only synthetic products like SPX500USDT /
-    tokenized-stock perps such as SOXL, SKHYNIXSTOCK, while tolerating naming
-    differences like '1000PEPE' vs 'PEPE').
-
-    FIX: if the Binance cross-check fails (returns None), this NEVER falls
-    back to the unfiltered MEXC list — that would let synthetic/tokenized
-    products slip straight through as if they were real coins. Instead it
-    reuses the last known GOOD (already Binance-filtered) symbol list, or
-    returns an empty list for this cycle if no such list exists yet."""
     global last_known_symbols
     for attempt in range(retries):
         try:
@@ -296,15 +252,8 @@ def get_top_usdt_symbols(n: int, retries=3):
                         usdt_perp.append((symbol, ticker["quoteVolume"], base))
             usdt_perp.sort(key=lambda x: x[1], reverse=True)
 
-            # Cross-check: only keep symbols whose base asset is ALSO a USDT-M
-            # perp on Binance (matched on the normalized base, not the full
-            # symbol string, so prefix differences like '1000PEPE' don't
-            # wrongly exclude a coin that's genuinely listed on both).
             binance_bases = get_binance_usdt_bases()
             if binance_bases is None:
-                # Binance cross-check failed this attempt — do NOT trade on an
-                # unfiltered MEXC list. Fall back to the last known GOOD
-                # (filtered) list instead, or bail out with an empty list.
                 if last_known_symbols:
                     print("[Cross-check] Binance unavailable — reusing last known FILTERED symbol list (not unfiltered MEXC data).")
                     return last_known_symbols
@@ -323,7 +272,6 @@ def get_top_usdt_symbols(n: int, retries=3):
             print(f"[Symbol Refresh Error] attempt {attempt + 1}/{retries}: {e}")
             time.sleep(2 * (attempt + 1))
 
-    # total failure — fall back instead of crashing
     if last_known_symbols:
         print("[Symbol Refresh] All attempts failed — reusing last known symbol list.")
         send_telegram_message("⚠️ Symbol refresh failed — continuing with the previous symbol list.")
@@ -434,12 +382,11 @@ def refresh_htf_cache(symbols):
 
 
 def _load_tf_data(symbol, timeframe):
-    """Fetch OHLCV once and pre-compute EMA9/EMA13/EMA21 + Session VWAP for a timeframe."""
     ohlcv = fetch_ohlcv_safe(symbol, timeframe, max(200, ATR_LEN * 4))
     if ohlcv is None or len(ohlcv) < ATR_LEN * 3:
         return None
 
-    closed = ohlcv[:-1]  # only closed candles
+    closed = ohlcv[:-1]
     closes = [c[4] for c in closed]
     volumes = [c[5] for c in closed]
 
@@ -462,7 +409,6 @@ def _load_tf_data(symbol, timeframe):
 
 
 def _cross(prev_a, prev_b, curr_a, curr_b):
-    """Returns 'bull' if a crossed above b, 'bear' if a crossed below b, else None."""
     if prev_a is None or prev_b is None or curr_a is None or curr_b is None:
         return None
     prev_diff = prev_a - prev_b
@@ -474,13 +420,30 @@ def _cross(prev_a, prev_b, curr_a, curr_b):
     return None
 
 
+def _persisted_direction(ema_fast, ema_mid, idx, min_persist):
+    """FIX 1: returns 'bull'/'bear' only if EMA_FAST vs EMA_MID has held the
+    SAME relative position for the last `min_persist` consecutive closed
+    candles ending at idx. Returns None if data is missing or the direction
+    flipped anywhere in that window (i.e. readiness is not yet stable)."""
+    start = idx - min_persist + 1
+    if start < 0:
+        return None
+    states = []
+    for k in range(start, idx + 1):
+        fa, mi = ema_fast[k], ema_mid[k]
+        if fa is None or mi is None:
+            return None
+        states.append("bull" if fa > mi else "bear")
+    if all(s == states[0] for s in states):
+        return states[0]
+    return None
+
+
 def check_symbol(symbol):
     """
-    Readiness (EMA9 vs EMA13 agreeing on both TFs) gates the Entry
+    Readiness (EMA9 vs EMA13 agreeing on both TFs, now required to PERSIST
+    for READINESS_MIN_PERSIST closed candles — FIX 1) gates the Entry
     (EMA13 x VWAP on the low TF, EMA9 x VWAP on the high TF).
-    With ENTRY_LOW_TF == ENTRY_HIGH_TF == "1h" by default, this collapses to
-    a single 1h check: entry fires when either EMA13 or EMA9 crosses the
-    Session VWAP on the 1h chart, in the direction EMA9/EMA13 already agree on.
     """
     low = _load_tf_data(symbol, ENTRY_LOW_TF)
     high = low if ENTRY_HIGH_TF == ENTRY_LOW_TF else _load_tf_data(symbol, ENTRY_HIGH_TF)
@@ -494,9 +457,16 @@ def check_symbol(symbol):
     if low["atr_avg"][i_low] is None or high["atr_avg"][i_high] is None:
         return
 
-    low_state = "bull" if low["ema9"][i_low] > low["ema13"][i_low] else "bear"
-    high_state = "bull" if high["ema9"][i_high] > high["ema13"][i_high] else "bear"
-    if low_state != high_state:
+    # FIX 2: track VWAP data gaps for both entry TFs.
+    note_vwap_status(f"SESSION|{ENTRY_LOW_TF}|{symbol}", low["closed"][i_low][0], low["vwap"][i_low] is None)
+    if high is not low:
+        note_vwap_status(f"SESSION|{ENTRY_HIGH_TF}|{symbol}", high["closed"][i_high][0], high["vwap"][i_high] is None)
+
+    # FIX 1: readiness must be a STABLE direction over the persistence window
+    # on BOTH TFs, not just true on this single candle.
+    low_state = _persisted_direction(low["ema9"], low["ema13"], i_low, READINESS_MIN_PERSIST)
+    high_state = _persisted_direction(high["ema9"], high["ema13"], i_high, READINESS_MIN_PERSIST)
+    if low_state is None or high_state is None or low_state != high_state:
         return
     readiness_dir = low_state
 
@@ -553,7 +523,8 @@ def check_symbol(symbol):
         f"⚡ <b>MEDIUM — Session VWAP Entry</b>\n"
         f"<b>{symbol}</b>\n"
         f"{direction} | Trigger: {trigger_desc}\n"
-        f"Readiness (EMA9/EMA13, {ENTRY_LOW_TF}+{ENTRY_HIGH_TF}): {'Bull' if readiness_dir == 'bull' else 'Bear'}\n"
+        f"Readiness (EMA9/EMA13, persisted {READINESS_MIN_PERSIST} candles, {ENTRY_LOW_TF}+{ENTRY_HIGH_TF}): "
+        f"{'Bull' if readiness_dir == 'bull' else 'Bear'}\n"
         f"Score: {score}/2\n"
         f"Price: {price:.6g}\n"
         f"ATR: {'OK' if atr_ok else 'Weak'} | Vol: {'OK' if vol_ok else ('Off' if not ENABLE_VOL_FILTER else 'Weak')}\n"
@@ -581,9 +552,14 @@ def check_monthly_vwap_cross(symbol):
 
     valid_idx = [i for i, v in enumerate(mvwap_series) if v is not None]
     if len(valid_idx) < 2:
+        # FIX 2: track this as a data gap on the most recent closed candle.
+        if closed:
+            note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[-1][0], True)
         return
 
     i_curr, i_prev = valid_idx[-1], valid_idx[-2]
+    note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[i_curr][0], False)
+
     ema_curr, mvwap_curr = ema_mid_series[i_curr], mvwap_series[i_curr]
     ema_prev, mvwap_prev = ema_mid_series[i_prev], mvwap_series[i_prev]
 
@@ -617,11 +593,6 @@ def check_monthly_vwap_cross(symbol):
 
 
 def get_kz_hour_range(ohlcv, day_offset, start_h, end_h):
-    """Returns (high, low) for candles falling on the given Cairo-local
-    calendar day (day_offset relative to Cairo 'today') and Cairo-local
-    hour window [start_h, end_h). All comparisons use Cairo local time
-    (UTC+2), not UTC, so the window lines up with the Cairo kill-zone
-    clock times defined above."""
     if not ohlcv:
         return None, None
     now = datetime.now(CAIRO_TZ)
@@ -639,22 +610,7 @@ def get_kz_hour_range(ohlcv, day_offset, start_h, end_h):
 
 
 def check_liquidity_sweep(symbol, timeframe):
-    """STRONG signal — Diamond: Judas Swing liquidity-sweep logic.
-
-    This is the one 15m exception in the bot: sweep of the Asia high/low
-    during the London kill zone, or sweep of the London high/low during
-    the NY AM kill zone. Always evaluated against ohlcv[:-1] (the last
-    CLOSED candle) — never the still-forming one.
-
-    Kill-zone hour check is done in Cairo local time (UTC+2) via CAIRO_TZ,
-    matching the ASIA_/LONDON_KZ_/NY_AM_KZ_ constants above, which are now
-    plain Cairo clock hours (10:00-12:00 London KZ, 16:00-18:00 NY AM KZ,
-    etc.) instead of UTC hours — this is what fixes the 2-hour-late signal.
-
-    The direction-aware cooldown key (bull/bear) is unchanged: a bullish
-    sweep no longer blocks a genuinely different bearish sweep on the same
-    symbol for the cooldown window, and vice versa.
-    """
+    """STRONG signal — Diamond: Judas Swing liquidity-sweep logic (unchanged)."""
     ohlcv = fetch_ohlcv_safe(symbol, timeframe, 300)
     if ohlcv is None or len(ohlcv) < DIAMOND_VOL_LEN + 5:
         return
@@ -716,17 +672,11 @@ def check_liquidity_sweep(symbol, timeframe):
 def check_monthly_vwap_sweep_reclaim(symbol):
     """STRONG signal — Diamond, Case 2: Monthly VWAP sweep/rejection + reclaim.
 
-    Bullish: the last CLOSED candle on MONTHLY_VWAP_TIMEFRAME wicks BELOW the
-    monthly VWAP (sweep/rejection there), closes back ABOVE it on above-average
-    volume (x MVWAP_VOL_MULT, default 1.1), AND EMA13 crosses above the Session
-    VWAP (same bullish direction) on MVWAP_RECLAIM_ENTRY_TF.
-
-    Bearish: mirror image — wick ABOVE the monthly VWAP, close back BELOW
-    it on above-average volume, with EMA13 crossing below the Session VWAP.
-
-    When MVWAP_RECLAIM_ENTRY_TF == MONTHLY_VWAP_TIMEFRAME (both default 1h),
-    the EMA13/Session VWAP confirmation reuses the same OHLCV already fetched
-    for the sweep/reclaim check instead of fetching it a second time.
+    FIX 3: the EMA13 x Session VWAP confirmation no longer has to land on the
+    EXACT same candle as the sweep/reclaim. It's now allowed to confirm on
+    the sweep candle itself OR up to MVWAP_RECLAIM_MAX_OFFSET candles AFTER
+    it (same direction). The signal fires on whichever candle the confirming
+    cross actually happens on, so it still only fires once per setup.
     """
     ohlcv = fetch_ohlcv_safe(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
     if ohlcv is None or len(ohlcv) < 10:
@@ -738,68 +688,93 @@ def check_monthly_vwap_sweep_reclaim(symbol):
 
     valid_idx = [i for i, val in enumerate(mvwap_series) if val is not None]
     if not valid_idx:
+        if closed:
+            note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[-1][0], True)
         return
-    i = valid_idx[-1]
-    ts, o, h, l, c, v = closed[i]
-    mvwap = mvwap_series[i]
+    note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[valid_idx[-1]][0], False)
 
-    bull_sweep = l < mvwap and c > mvwap
-    bear_sweep = h > mvwap and c < mvwap
-    if not (bull_sweep or bear_sweep):
-        return
-    needed_dir = "bull" if bull_sweep else "bear"
+    i_latest = len(closed) - 1  # last CLOSED candle overall
 
-    volumes = [row[5] for row in closed[max(0, i - MVWAP_VOL_LEN): i]]
-    vol_avg = sum(volumes) / len(volumes) if volumes else 0
-    volume_ok = vol_avg > 0 and v > vol_avg * MVWAP_VOL_MULT
-    if not volume_ok:
-        return
-
-    # EMA13 x Session VWAP confirmation, same direction, on its own TF —
-    # reuse this fetch's data instead of a second API call when the TFs match.
+    # Build the EMA13 / Session VWAP series once for the confirmation leg.
     if MVWAP_RECLAIM_ENTRY_TF == MONTHLY_VWAP_TIMEFRAME:
         entry_closes = [row[4] for row in closed]
         entry_ema13 = calculate_ema(entry_closes, EMA_MID)
         entry_vwap = calculate_session_vwap(closed, get_session_start_ms())
-        j = len(closed) - 1
-        if j < 1:
-            return
-        cross_dir = _cross(
-            entry_ema13[j - 1], entry_vwap[j - 1],
-            entry_ema13[j], entry_vwap[j],
-        )
+        entry_closed = closed
     else:
         entry = _load_tf_data(symbol, MVWAP_RECLAIM_ENTRY_TF)
         if entry is None:
             return
-        j = len(entry["closed"]) - 1
-        if j < 1:
-            return
-        cross_dir = _cross(
-            entry["ema13"][j - 1], entry["vwap"][j - 1],
-            entry["ema13"][j], entry["vwap"][j],
-        )
-    if cross_dir != needed_dir:
+        entry_ema13 = entry["ema13"]
+        entry_vwap = entry["vwap"]
+        entry_closed = entry["closed"]
+
+    j_latest = len(entry_closed) - 1
+    if j_latest < 1:
+        return
+
+    # The confirming cross must be happening RIGHT NOW (on the latest closed
+    # candle) — that's what makes the signal fire exactly once, when it's
+    # actually confirmed, instead of re-firing every cycle.
+    cross_dir_now = _cross(
+        entry_ema13[j_latest - 1], entry_vwap[j_latest - 1],
+        entry_ema13[j_latest], entry_vwap[j_latest],
+    )
+    if cross_dir_now is None:
+        return
+
+    # Look back up to MVWAP_RECLAIM_MAX_OFFSET candles (in monthly-TF terms)
+    # for a sweep/reclaim in the SAME direction as the cross happening now.
+    matched_sweep = None
+    for offset in range(0, MVWAP_RECLAIM_MAX_OFFSET + 1):
+        sidx = i_latest - offset
+        if sidx < 0 or sidx not in valid_idx:
+            continue
+        ts, o, h, l, c, v = closed[sidx]
+        mvwap = mvwap_series[sidx]
+        bull_sweep = l < mvwap and c > mvwap
+        bear_sweep = h > mvwap and c < mvwap
+        if not (bull_sweep or bear_sweep):
+            continue
+        sweep_dir = "bull" if bull_sweep else "bear"
+        if sweep_dir != cross_dir_now:
+            continue
+
+        volumes = [row[5] for row in closed[max(0, sidx - MVWAP_VOL_LEN): sidx]]
+        vol_avg = sum(volumes) / len(volumes) if volumes else 0
+        volume_ok = vol_avg > 0 and v > vol_avg * MVWAP_VOL_MULT
+        if not volume_ok:
+            continue
+
+        matched_sweep = {
+            "dir": sweep_dir, "ts": ts, "c": c, "mvwap": mvwap,
+            "v": v, "vol_avg": vol_avg,
+        }
+        break
+
+    if matched_sweep is None:
         return
 
     cooldown_key = f"MVWAP_SWEEP|{symbol}"
-    now_ms = ts
+    now_ms = entry_closed[j_latest][0]
     last_ms = last_signal_time.get(cooldown_key)
     if last_ms is not None and (now_ms - last_ms) < MVWAP_RECLAIM_COOLDOWN_MINUTES * 60 * 1000:
         return
 
     direction = (
         "🟢 Bullish — swept below Monthly VWAP, reclaimed above it, EMA13 crossed back above Session VWAP"
-        if bull_sweep else
+        if matched_sweep["dir"] == "bull" else
         "🔴 Bearish — swept above Monthly VWAP, rejected below it, EMA13 crossed back below Session VWAP"
     )
     msg = (
         f"💎 <b>STRONG — DIAMOND Monthly VWAP Reclaim</b>\n"
         f"<b>{symbol}</b> [{MONTHLY_VWAP_TIMEFRAME}+{MVWAP_RECLAIM_ENTRY_TF}]\n"
         f"{direction}\n"
-        f"Price: {c:.6g}\n"
-        f"Monthly VWAP: {mvwap:.6g}\n"
-        f"Volume: {v:.0f} (avg {vol_avg:.0f}, x{v / vol_avg:.2f})"
+        f"Sweep price: {matched_sweep['c']:.6g}\n"
+        f"Monthly VWAP: {matched_sweep['mvwap']:.6g}\n"
+        f"Volume at sweep: {matched_sweep['v']:.0f} (avg {matched_sweep['vol_avg']:.0f}, "
+        f"x{matched_sweep['v'] / matched_sweep['vol_avg']:.2f})\n"
+        f"Confirmed by EMA13 x Session VWAP cross on the current candle."
     )
     send_telegram_message(msg)
     print(msg.replace("\n", " | "))
@@ -809,14 +784,11 @@ def check_monthly_vwap_sweep_reclaim(symbol):
 
 
 def run_bot():
-    """The actual bot loop. Any exception inside a single symbol's checks is
-    caught right there; any exception that somehow escapes that is caught by
-    the outer per-cycle try/except so the loop keeps running."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build (Cairo KZ)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v3 (Cairo KZ, 3 fixes)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
@@ -831,8 +803,6 @@ def run_bot():
 
         try:
             for symbol in symbols:
-                # STRONG signals first, then MEDIUM — each wrapped individually
-                # so one bad symbol/API hiccup never blocks the rest.
                 if ENABLE_DIAMOND_SIGNAL:
                     try:
                         check_liquidity_sweep(symbol, DIAMOND_TIMEFRAME)
@@ -887,8 +857,6 @@ def run_bot():
                 last_heartbeat = now
 
         except Exception as e:
-            # Absolute last line of defense for one loop cycle: log it,
-            # notify, and keep the process alive for the next cycle.
             print(f"[LOOP ERROR] {e}\n{traceback.format_exc()}")
             try:
                 send_telegram_message(f"⚠️ Bot hit an internal error this cycle but is continuing: {e}")
@@ -903,14 +871,9 @@ def run_bot():
 
 
 def main():
-    """Outer auto-restart wrapper: if run_bot() ever dies from something
-    fatal that happened before/outside its own internal loop protection
-    (e.g. during startup), wait a bit and restart it instead of exiting."""
     while True:
         try:
             run_bot()
-            # run_bot() only returns normally on a config error (missing
-            # tokens) — don't restart-loop forever in that case.
             print("run_bot() returned without an exception — stopping (check config).")
             break
         except Exception as e:
