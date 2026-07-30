@@ -1,0 +1,17 @@
+# Core dependencies for MEXC VWAP + EMA Telegram Bot on Railway
+
+# Exchange Integration (MEXC)
+ccxt>=4.2.0
+
+# Data Processing & Technical Indicators (EMA9, EMA13, VWAP)
+pandas>=2.1.0
+numpy>=1.26.0
+pandas-ta>=0.3.14b0
+
+# Telegram Notifications
+python-telegram-bot>=20.7
+requests>=2.31.0
+
+# Environment & Utility
+python-dotenv>=1.0.0
+apscheduler>=3.10.4
