@@ -143,10 +143,18 @@ MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "15m")
 # gold-linked XAU/XAG/XAUT, which is your core focus) — the names that
 # actually respect EMA/VWAP technical structure instead of gapping on thin
 # order books.
+# FINAL TRIM (edit): after live results showed all 6 mid-tier alts
+# (DOGE/ADA/AVAX/LTC/BCH/TRX) hit stop-loss while only BTC survived, the
+# watchlist is cut down hard. The reasoning isn't just "these got hunted" —
+# it's structural: almost every crypto altcoin moves with BTC's beta on a
+# 15m timeframe (correlation typically 0.8-0.95), so adding them doesn't
+# actually diversify the signal set, it just re-serves the same BTC move
+# with extra noise and thinner liquidity layered on top. The ONLY
+# genuinely decorrelated instrument left is gold (XAUT/XAU/XAG) — a
+# different asset class entirely, driven by macro/dollar strength rather
+# than crypto flow, and it's your core focus anyway.
 WATCHLIST_BASES = [
-    "BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "AVAX", "LTC", "BCH", "TRX",
-    "SUI", "DOGE", "NEAR", "UNI", "TAO", "WLD", "XMR", "ENA", "ZEC",
-    "ONDO", "KAITO", "HYPE",
+    "BTC",
     "XAU", "XAG", "XAUT",
 ]
 # ------------------------------------------------------------
