@@ -1,32 +1,56 @@
 """
 EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v6 (fixes applied)
 -------------------------------------------------------------------------
-TIMEFRAME REWORK (this version):
-  Everything runs on 15m EXCEPT the Diamond Liquidity Sweep, which is now
-  on 1h (previously the reverse: entry logic was 1h and the sweep was 15m).
+LIVE-READY BUILD. Entry/Monthly-VWAP/Diamond-Sweep all run on 15m. HTF bias
+runs on 1h + 4h (real higher timeframes above the entry, not the entry TF
+compared to itself). Three trap-reduction filters added on top of the base
+v6 fixes — see below.
+
+TIMEFRAME: everything trade-facing runs on 15m, including the Diamond
+Liquidity Sweep. An earlier version tried the Sweep on 1h, but a kill-zone
+wick sweep/reclaim often completes and reverses within a single 1h candle —
+by close, the sweep no longer shows in the candle's shape, so real hunts
+were missed or caught too late. 15m keeps each sweep on its own candle.
 
   Changes made vs the original v6:
     - ENTRY_LOW_TF / ENTRY_HIGH_TF: 1h -> 15m
     - MONTHLY_VWAP_TIMEFRAME / MVWAP_RECLAIM_ENTRY_TF: 1h -> 15m
-    - DIAMOND_TIMEFRAME (liquidity sweep): 15m -> 1h
-    - HTF1: 1h -> 15m, HTF2: 4h -> 1h
-      (kept as a genuine HIGHER timeframe bias filter above the 15m entry —
-      setting both HTF1/HTF2 to 15m would make the "HTF bias" check compare
-      the entry TF against itself, which defeats its purpose)
+    - DIAMOND_TIMEFRAME (liquidity sweep): stays 15m
+    - HTF1: 1h, HTF2: 4h — genuine higher-timeframe bias above the 15m
+      entry (previously drifted to 15m/1h, which left only one real
+      zoomed-out timeframe; now there are two, and both actually gate
+      the entry — see TRAP-FIX C below).
     - Monthly VWAP lookback fetch limit was hardcoded as "24 * 31 + 20"
       (24 = candles/day, correct ONLY for 1h candles). Now computed
       dynamically from MONTHLY_VWAP_TIMEFRAME so a real ~31-day window is
       still fetched at 15m (96 candles/day) instead of silently only
       covering ~3 days of data.
-    - COOLDOWN_MINUTES (Session VWAP entry): 15 -> 30. On 15m candles a
-      15-minute cooldown is only 1 bar, which barely throttles repeat
-      signals. Bumped to 2 bars (30m).
-    - DIAMOND_COOLDOWN_MINUTES: 30 -> 60. The sweep now evaluates 1h
-      candles, so a 30-minute cooldown was less than a single bar and
-      could never actually apply. Bumped to 1 full bar (60m).
+    - COOLDOWN_MINUTES (Session VWAP entry): 15 -> 30 (2 bars at 15m).
+    - DIAMOND_COOLDOWN_MINUTES: stays 30 (1 bar at 15m).
+    - Symbol selection (get_top_usdt_symbols) no longer cross-checks against
+      Binance. It previously required every MEXC symbol to also be listed
+      as a USDT perp on Binance before using it; any Binance-side failure
+      meant the whole list came back empty (0 symbols monitored, silently).
+      Now it's MEXC-only: top N active USDT perps on MEXC by 24h volume.
+
+  TRAP-REDUCTION FIXES (new):
+    A) ENABLE_VOL_FILTER now defaults ON (was OFF) with VOL_MULT raised to
+       1.2. A breakout entry with no real volume behind it is a classic
+       trap signature — the confirming candle must now show genuinely
+       above-average participation, not just be allowed through unchecked.
+    B) Diamond Liquidity Sweep now requires the rejecting wick to be at
+       least DIAMOND_MIN_WICK_RATIO (default 0.5, i.e. 50%) of the candle's
+       total high-low range. Previously ANY close back inside the range
+       counted as a sweep, including a one-tick poke with no real
+       rejection — this filters those out.
+    C) HTF1/HTF2 alignment used to be informational only (a 0-2 "score"
+       shown in the alert but never blocking). HTF_MIN_SCORE (default 1)
+       now GATES the entry: at least one of the 1h/4h biases must agree
+       with the signal's direction, or it's suppressed. A signal fighting
+       both higher timeframes is exactly the shape of most traps.
 
 SIGNAL STRENGTH TIERS:
-    STRONG  -> Diamond (Liquidity Sweep, 1h), Monthly VWAP Cross (15m), Monthly VWAP Reclaim (15m)
+    STRONG  -> Diamond (Liquidity Sweep, 15m), Monthly VWAP Cross (15m), Monthly VWAP Reclaim (15m)
     MEDIUM  -> Session VWAP / EMA entry (15m)
 """
 
@@ -46,21 +70,33 @@ TOP_N_SYMBOLS = int(os.environ.get("TOP_N_SYMBOLS", "25"))
 
 ENTRY_LOW_TF = os.environ.get("ENTRY_LOW_TF", "15m")    # EMA13 x VWAP — main timeframe
 ENTRY_HIGH_TF = os.environ.get("ENTRY_HIGH_TF", "15m")   # EMA9  x VWAP — main timeframe
-HTF1 = os.environ.get("HTF1", "15m")
-HTF2 = os.environ.get("HTF2", "1h")
+HTF1 = os.environ.get("HTF1", "1h")
+HTF2 = os.environ.get("HTF2", "4h")
 
 EMA_FAST = int(os.environ.get("EMA_FAST", "9"))
 EMA_MID = int(os.environ.get("EMA_MID", "13"))
 EMA_SLOW = int(os.environ.get("EMA_SLOW", "21"))
 
-ENABLE_VOL_FILTER = os.environ.get("ENABLE_VOL_FILTER", "false").lower() == "true"
+# Trap-reduction fix A: volume filter was optional (default OFF) — a fake
+# breakout with no real volume behind it is a classic trap. Now ON by
+# default, with the multiplier raised above 1.0x so the confirming candle
+# needs genuinely above-average participation, not just average.
+ENABLE_VOL_FILTER = os.environ.get("ENABLE_VOL_FILTER", "true").lower() == "true"
 VOL_LEN = int(os.environ.get("VOL_LEN", "20"))
-VOL_MULT = float(os.environ.get("VOL_MULT", "1.0"))
+VOL_MULT = float(os.environ.get("VOL_MULT", "1.2"))
 
 ATR_LEN = int(os.environ.get("ATR_LEN", "14"))
 ATR_MULT = float(os.environ.get("ATR_MULT", "0.85"))
 
 COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES", "30"))
+
+# Trap-reduction fix C: HTF1/HTF2 alignment used to be informational only
+# (shown as a 0-2 score but never blocking). A signal with ZERO higher-
+# timeframe support behind it — i.e. fighting both the 1h and 4h trend — is
+# exactly the shape of most traps. HTF_MIN_SCORE now gates the entry: at
+# least this many of {HTF1, HTF2} must agree with the signal's direction or
+# the entry is suppressed.
+HTF_MIN_SCORE = int(os.environ.get("HTF_MIN_SCORE", "1"))
 
 # --- FIX 1: readiness must persist for N consecutive closed candles on
 # BOTH entry TFs, in the same direction, before an entry is allowed to fire.
@@ -99,10 +135,17 @@ MVWAP_RECLAIM_COOLDOWN_MINUTES = int(os.environ.get("MVWAP_RECLAIM_COOLDOWN_MINU
 MVWAP_VOL_LEN = int(os.environ.get("MVWAP_VOL_LEN", "20"))
 MVWAP_VOL_MULT = float(os.environ.get("MVWAP_VOL_MULT", "1.1"))
 ENABLE_DIAMOND_SIGNAL = os.environ.get("ENABLE_DIAMOND_SIGNAL", "true").lower() == "true"
-DIAMOND_TIMEFRAME = os.environ.get("DIAMOND_TIMEFRAME", "1h")
+DIAMOND_TIMEFRAME = os.environ.get("DIAMOND_TIMEFRAME", "15m")
 DIAMOND_VOL_MULT = float(os.environ.get("DIAMOND_VOL_MULT", "1.3"))
 DIAMOND_VOL_LEN = int(os.environ.get("DIAMOND_VOL_LEN", "20"))
-DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "60"))
+DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "30"))
+
+# Trap-reduction fix B: previously any close back inside the range counted
+# as a "sweep", even a marginal one-tick poke. A real liquidity grab shows a
+# long rejection wick — most of the candle's range is the wick, not the
+# body. DIAMOND_MIN_WICK_RATIO requires the rejecting wick to be at least
+# this fraction of the candle's total high-low range before it counts.
+DIAMOND_MIN_WICK_RATIO = float(os.environ.get("DIAMOND_MIN_WICK_RATIO", "0.5"))
 
 # All of the following are CAIRO LOCAL HOURS (UTC+2), not UTC:
 ASIA_START_H, ASIA_END_H = 0, 8
@@ -561,12 +604,18 @@ def check_symbol(symbol):
     if not (atr_ok and vol_ok and cooldown_ok):
         return
 
-    price = data["closes"][i]
+    # Trap-reduction fix C: require at least HTF_MIN_SCORE higher-timeframe
+    # agreement before firing. A signal with zero HTF support is exactly
+    # the shape of most traps — entering against both the 1h and 4h trend.
     htf = htf_cache.get(symbol, {HTF1: "flat", HTF2: "flat"})
     score = sum([
         1 if htf.get(HTF1) == fired_dir else 0,
         1 if htf.get(HTF2) == fired_dir else 0,
     ])
+    if score < HTF_MIN_SCORE:
+        return
+
+    price = data["closes"][i]
 
     trigger_desc = (
         f"EMA13 x Session VWAP ({ENTRY_LOW_TF})" if fired_tf == ENTRY_LOW_TF
@@ -665,11 +714,16 @@ def get_kz_hour_range(ohlcv, day_offset, start_h, end_h):
 
 
 def check_liquidity_sweep(symbol, timeframe):
-    """STRONG signal — Diamond: Judas Swing liquidity-sweep logic (unchanged).
-    Runs on DIAMOND_TIMEFRAME, which is 1h in this version — a kill-zone
-    wick sweep is still a fast pattern, but 1h keeps it consistent with the
-    request to run the sweep check on the higher timeframe while everything
-    else runs on 15m."""
+    """STRONG signal — Diamond: Judas Swing liquidity-sweep logic.
+    Runs on DIAMOND_TIMEFRAME (15m). A 1h version of this check was tried,
+    but a kill-zone wick sweep/reclaim frequently completes and reverses
+    within a single 1h candle — by the time that candle closes, the sweep
+    is no longer visible in the candle's shape, so real sweeps were being
+    missed or caught too late. 15m keeps each sweep/reclaim on its own
+    candle so it's caught close to when it actually happens.
+    TRAP-FIX B: also requires the rejecting wick to be at least
+    DIAMOND_MIN_WICK_RATIO of the candle's total range, so a marginal
+    one-tick poke back inside the range no longer counts as a sweep."""
     ohlcv = fetch_ohlcv_cached(symbol, timeframe, 300)
     if ohlcv is None or len(ohlcv) < DIAMOND_VOL_LEN + 5:
         return
@@ -702,7 +756,20 @@ def check_liquidity_sweep(symbol, timeframe):
     high_sweep = h > ref_high and c < ref_high
     low_sweep = l < ref_low and c > ref_low
 
-    if not ((high_sweep or low_sweep) and volume_ok):
+    # Trap-reduction fix B: require the rejecting wick to be a real
+    # rejection, not a marginal poke — the wick must make up at least
+    # DIAMOND_MIN_WICK_RATIO of the candle's total high-low range.
+    candle_range = h - l
+    wick_ok = False
+    if candle_range > 0:
+        if high_sweep:
+            upper_wick = h - max(o, c)
+            wick_ok = (upper_wick / candle_range) >= DIAMOND_MIN_WICK_RATIO
+        elif low_sweep:
+            lower_wick = min(o, c) - l
+            wick_ok = (lower_wick / candle_range) >= DIAMOND_MIN_WICK_RATIO
+
+    if not ((high_sweep or low_sweep) and volume_ok and wick_ok):
         return
 
     sweep_dir = "bear" if high_sweep else "bull"
@@ -870,7 +937,7 @@ def run_bot():
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — 15m build (Diamond sweep on 1h, Cairo KZ)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — full 15m build (Cairo KZ)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
@@ -932,7 +999,7 @@ def run_bot():
                 last_htf_refresh = now
 
             if now - last_heartbeat > HEARTBEAT_INTERVAL_HOURS * 3600:
-                active = ["STRONG: Diamond/Sweep (1h Asia/London hunt)" if ENABLE_DIAMOND_SIGNAL else None,
+                active = ["STRONG: Diamond/Sweep (15m Asia/London hunt)" if ENABLE_DIAMOND_SIGNAL else None,
                           "STRONG: Diamond/MVWAP Reclaim (15m)" if ENABLE_MVWAP_RECLAIM_SIGNAL else None,
                           "STRONG: Monthly VWAP (15m)" if ENABLE_MONTHLY_VWAP_SIGNAL else None,
                           "MEDIUM: Session VWAP Entry (15m)"]
