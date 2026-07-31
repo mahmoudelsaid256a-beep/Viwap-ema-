@@ -1,58 +1,33 @@
 """
 EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v6 (fixes applied)
 -------------------------------------------------------------------------
-Same core entry logic as v5, PLUS one additional fix:
+TIMEFRAME REWORK (this version):
+  Everything runs on 15m EXCEPT the Diamond Liquidity Sweep, which is now
+  on 1h (previously the reverse: entry logic was 1h and the sweep was 15m).
 
-  FIX 8 — Redundant OHLCV fetches per symbol per scan cycle:
-    Previously check_liquidity_sweep, check_monthly_vwap_cross,
-    check_monthly_vwap_sweep_reclaim, and check_symbol (via _load_tf_data)
-    each called fetch_ohlcv_safe independently — up to 4 separate exchange
-    calls per symbol per cycle, several of them for the IDENTICAL
-    (symbol, timeframe) pair (e.g. MONTHLY_VWAP_TIMEFRAME is fetched by both
-    the monthly-cross and the monthly-sweep/reclaim checks with the exact
-    same limit). fetch_ohlcv_cached() now wraps fetch_ohlcv_safe with a
-    per-scan-cycle cache keyed by (symbol, timeframe): the first caller for
-    a given pair fetches, later callers in the same cycle reuse the result
-    (slicing down if they need fewer candles than what's cached). The cache
-    is cleared at the top of every scan cycle so data always reflects the
-    latest fetch for that cycle. With default settings this cuts fetches
-    per symbol per cycle from 4 down to ~2.
-
-Carried over from v5 (three fixes on top of v4's four):
-
-  FIX 5 — Cooldown was direction-blind:
-
-  FIX 5 — Cooldown was direction-blind:
-    Previously cooldown_key = f"{symbol}|{fired_tf}" ignored direction, so a
-    BUY signal would block a genuine, opposite-direction SELL signal on the
-    same symbol/timeframe until the cooldown expired — even on a real trend
-    reversal. Cooldown key now includes fired_dir, so opposite-direction
-    signals are never blocked by each other; only repeats of the SAME
-    direction are throttled.
-
-  FIX 6 — Missing None-guard on atr_avg[i] at the actual fired candle:
-    FIX 4 (v4) allows the confirming cross to be found at an index `i` that
-    is earlier than the latest closed candle (i_low/i_high). The old code
-    only checked atr_avg at i_low/i_high, not at the actual candle `i` where
-    the signal fires — if atr_avg[i] happened to be None there, atr_ok's
-    comparison would raise a TypeError, get silently swallowed by the
-    outer try/except in the main loop, and the entry would vanish with no
-    alert. Now atr_avg[i] (and atr[i]) are explicitly checked before use.
-
-  FIX 7 — Monthly VWAP sweep/reclaim offset was candle-index based, which
-    silently breaks if MVWAP_RECLAIM_ENTRY_TF != MONTHLY_VWAP_TIMEFRAME
-    (an index offset of N candles means a different amount of real time on
-    each series). The lookback window is now expressed and compared in
-    milliseconds, computed from the monthly-TF candle duration, so it stays
-    correct regardless of whether the two timeframes match.
+  Changes made vs the original v6:
+    - ENTRY_LOW_TF / ENTRY_HIGH_TF: 1h -> 15m
+    - MONTHLY_VWAP_TIMEFRAME / MVWAP_RECLAIM_ENTRY_TF: 1h -> 15m
+    - DIAMOND_TIMEFRAME (liquidity sweep): 15m -> 1h
+    - HTF1: 1h -> 15m, HTF2: 4h -> 1h
+      (kept as a genuine HIGHER timeframe bias filter above the 15m entry —
+      setting both HTF1/HTF2 to 15m would make the "HTF bias" check compare
+      the entry TF against itself, which defeats its purpose)
+    - Monthly VWAP lookback fetch limit was hardcoded as "24 * 31 + 20"
+      (24 = candles/day, correct ONLY for 1h candles). Now computed
+      dynamically from MONTHLY_VWAP_TIMEFRAME so a real ~31-day window is
+      still fetched at 15m (96 candles/day) instead of silently only
+      covering ~3 days of data.
+    - COOLDOWN_MINUTES (Session VWAP entry): 15 -> 30. On 15m candles a
+      15-minute cooldown is only 1 bar, which barely throttles repeat
+      signals. Bumped to 2 bars (30m).
+    - DIAMOND_COOLDOWN_MINUTES: 30 -> 60. The sweep now evaluates 1h
+      candles, so a 30-minute cooldown was less than a single bar and
+      could never actually apply. Bumped to 1 full bar (60m).
 
 SIGNAL STRENGTH TIERS:
-    STRONG  -> Diamond (Liquidity Sweep), Monthly VWAP Cross, Monthly VWAP Reclaim
-    MEDIUM  -> Session VWAP / EMA entry
-
-MAIN TIMEFRAME: 1h, for everything EXCEPT the Asia/London kill-zone
-liquidity hunt, which stays on 15m by design (a kill-zone wick sweep is a
-fast, low-timeframe pattern — the whole kill zone window is only 2 hours).
+    STRONG  -> Diamond (Liquidity Sweep, 1h), Monthly VWAP Cross (15m), Monthly VWAP Reclaim (15m)
+    MEDIUM  -> Session VWAP / EMA entry (15m)
 """
 
 import ccxt
@@ -69,10 +44,10 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 TOP_N_SYMBOLS = int(os.environ.get("TOP_N_SYMBOLS", "25"))
 
-ENTRY_LOW_TF = os.environ.get("ENTRY_LOW_TF", "1h")    # EMA13 x VWAP — main timeframe
-ENTRY_HIGH_TF = os.environ.get("ENTRY_HIGH_TF", "1h")   # EMA9  x VWAP — main timeframe
-HTF1 = os.environ.get("HTF1", "1h")
-HTF2 = os.environ.get("HTF2", "4h")
+ENTRY_LOW_TF = os.environ.get("ENTRY_LOW_TF", "15m")    # EMA13 x VWAP — main timeframe
+ENTRY_HIGH_TF = os.environ.get("ENTRY_HIGH_TF", "15m")   # EMA9  x VWAP — main timeframe
+HTF1 = os.environ.get("HTF1", "15m")
+HTF2 = os.environ.get("HTF2", "1h")
 
 EMA_FAST = int(os.environ.get("EMA_FAST", "9"))
 EMA_MID = int(os.environ.get("EMA_MID", "13"))
@@ -85,7 +60,7 @@ VOL_MULT = float(os.environ.get("VOL_MULT", "1.0"))
 ATR_LEN = int(os.environ.get("ATR_LEN", "14"))
 ATR_MULT = float(os.environ.get("ATR_MULT", "0.85"))
 
-COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES", "15"))
+COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES", "30"))
 
 # --- FIX 1: readiness must persist for N consecutive closed candles on
 # BOTH entry TFs, in the same direction, before an entry is allowed to fire.
@@ -124,10 +99,10 @@ MVWAP_RECLAIM_COOLDOWN_MINUTES = int(os.environ.get("MVWAP_RECLAIM_COOLDOWN_MINU
 MVWAP_VOL_LEN = int(os.environ.get("MVWAP_VOL_LEN", "20"))
 MVWAP_VOL_MULT = float(os.environ.get("MVWAP_VOL_MULT", "1.1"))
 ENABLE_DIAMOND_SIGNAL = os.environ.get("ENABLE_DIAMOND_SIGNAL", "true").lower() == "true"
-DIAMOND_TIMEFRAME = os.environ.get("DIAMOND_TIMEFRAME", "15m")
+DIAMOND_TIMEFRAME = os.environ.get("DIAMOND_TIMEFRAME", "1h")
 DIAMOND_VOL_MULT = float(os.environ.get("DIAMOND_VOL_MULT", "1.3"))
 DIAMOND_VOL_LEN = int(os.environ.get("DIAMOND_VOL_LEN", "20"))
-DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "30"))
+DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "60"))
 
 # All of the following are CAIRO LOCAL HOURS (UTC+2), not UTC:
 ASIA_START_H, ASIA_END_H = 0, 8
@@ -138,8 +113,8 @@ NY_AM_KZ_START_H, NY_AM_KZ_END_H = 16, 18
 # --- Monthly VWAP Cross settings --- STRONG signal
 ENABLE_MONTHLY_VWAP_SIGNAL = os.environ.get("ENABLE_MONTHLY_VWAP_SIGNAL", "true").lower() == "true"
 MONTHLY_VWAP_COOLDOWN_MINUTES = int(os.environ.get("MONTHLY_VWAP_COOLDOWN_MINUTES", "60"))
-MONTHLY_VWAP_TIMEFRAME = os.environ.get("MONTHLY_VWAP_TIMEFRAME", "1h")
-MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "1h")
+MONTHLY_VWAP_TIMEFRAME = os.environ.get("MONTHLY_VWAP_TIMEFRAME", "15m")
+MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "15m")
 # ------------------------------------------------------------
 
 exchange = ccxt.mexc({"enableRateLimit": True, "options": {"defaultType": "swap"}})
@@ -405,6 +380,25 @@ def calculate_monthly_vwap(ohlcv, month_start_ms):
     return calculate_session_vwap(ohlcv, month_start_ms)
 
 
+def _timeframe_to_ms(timeframe: str) -> int:
+    """Converts a ccxt-style timeframe string ('1h', '15m', '4h', '1d', ...)
+    into milliseconds. Used to express lookback windows in real time rather
+    than raw candle-index/day-count assumptions, so behavior stays correct
+    regardless of which timeframe a given check is running on."""
+    units = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+    unit = timeframe[-1]
+    amount = int(timeframe[:-1])
+    return amount * units[unit]
+
+
+def _bars_for_days(timeframe: str, days: int) -> int:
+    """How many candles of `timeframe` fit in `days` days. Used for the
+    Monthly VWAP lookback fetch so a real ~31-day window is retrieved
+    regardless of timeframe (was previously hardcoded assuming 1h/24-per-day
+    candles, which silently under-fetched on any other timeframe)."""
+    return int((days * 86_400_000) // _timeframe_to_ms(timeframe))
+
+
 def get_htf_bias(symbol, timeframe):
     try:
         ohlcv = fetch_ohlcv_safe(symbol, timeframe, EMA_SLOW + 5)
@@ -637,7 +631,7 @@ def check_symbol(symbol):
 
 def check_monthly_vwap_cross(symbol):
     """STRONG signal: EMA_MID crossing the monthly (month-to-date) VWAP."""
-    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
+    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, _bars_for_days(MONTHLY_VWAP_TIMEFRAME, 31) + 20)
     if ohlcv is None or len(ohlcv) < 10:
         return
 
@@ -708,7 +702,11 @@ def get_kz_hour_range(ohlcv, day_offset, start_h, end_h):
 
 
 def check_liquidity_sweep(symbol, timeframe):
-    """STRONG signal — Diamond: Judas Swing liquidity-sweep logic (unchanged)."""
+    """STRONG signal — Diamond: Judas Swing liquidity-sweep logic (unchanged).
+    Runs on DIAMOND_TIMEFRAME, which is 1h in this version — a kill-zone
+    wick sweep is still a fast pattern, but 1h keeps it consistent with the
+    request to run the sweep check on the higher timeframe while everything
+    else runs on 15m."""
     ohlcv = fetch_ohlcv_cached(symbol, timeframe, 300)
     if ohlcv is None or len(ohlcv) < DIAMOND_VOL_LEN + 5:
         return
@@ -767,18 +765,6 @@ def check_liquidity_sweep(symbol, timeframe):
     save_state()
 
 
-def _timeframe_to_ms(timeframe: str) -> int:
-    """Converts a ccxt-style timeframe string ('1h', '15m', '4h', '1d', ...)
-    into milliseconds. Used by FIX 7 to express the sweep/reclaim lookback
-    window in real time rather than raw candle-index offsets, so it stays
-    correct even when MVWAP_RECLAIM_ENTRY_TF differs from
-    MONTHLY_VWAP_TIMEFRAME."""
-    units = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
-    unit = timeframe[-1]
-    amount = int(timeframe[:-1])
-    return amount * units[unit]
-
-
 def check_monthly_vwap_sweep_reclaim(symbol):
     """STRONG signal — Diamond, Case 2: Monthly VWAP sweep/rejection + reclaim.
 
@@ -794,8 +780,12 @@ def check_monthly_vwap_sweep_reclaim(symbol):
     A raw index offset silently means different amounts of real time on the
     monthly series vs. the entry-TF series whenever they're not the same
     timeframe — the ms-based window fixes that regardless of the two TFs.
+
+    In this version MONTHLY_VWAP_TIMEFRAME and MVWAP_RECLAIM_ENTRY_TF are
+    both 15m, so this always takes the same-TF branch below (no extra
+    exchange call needed).
     """
-    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
+    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, _bars_for_days(MONTHLY_VWAP_TIMEFRAME, 31) + 20)
     if ohlcv is None or len(ohlcv) < 10:
         return
 
@@ -917,7 +907,7 @@ def run_bot():
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v6 (Cairo KZ, 8 fixes)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — 15m build (Diamond sweep on 1h, Cairo KZ)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
@@ -979,10 +969,10 @@ def run_bot():
                 last_htf_refresh = now
 
             if now - last_heartbeat > HEARTBEAT_INTERVAL_HOURS * 3600:
-                active = ["STRONG: Diamond/Sweep (15m Asia/London hunt)" if ENABLE_DIAMOND_SIGNAL else None,
-                          "STRONG: Diamond/MVWAP Reclaim (1h)" if ENABLE_MVWAP_RECLAIM_SIGNAL else None,
-                          "STRONG: Monthly VWAP (1h)" if ENABLE_MONTHLY_VWAP_SIGNAL else None,
-                          "MEDIUM: Session VWAP Entry (1h)"]
+                active = ["STRONG: Diamond/Sweep (1h Asia/London hunt)" if ENABLE_DIAMOND_SIGNAL else None,
+                          "STRONG: Diamond/MVWAP Reclaim (15m)" if ENABLE_MVWAP_RECLAIM_SIGNAL else None,
+                          "STRONG: Monthly VWAP (15m)" if ENABLE_MONTHLY_VWAP_SIGNAL else None,
+                          "MEDIUM: Session VWAP Entry (15m)"]
                 active = [a for a in active if a]
                 send_telegram_message(
                     f"✅ Bot alive — {len(symbols)} symbols | Signals: {', '.join(active)} (MEXC)"
