@@ -1,7 +1,26 @@
 """
-EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v5 (fixes applied)
+EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v6 (fixes applied)
 -------------------------------------------------------------------------
-Same core entry logic as v4, PLUS three additional fixes:
+Same core entry logic as v5, PLUS one additional fix:
+
+  FIX 8 — Redundant OHLCV fetches per symbol per scan cycle:
+    Previously check_liquidity_sweep, check_monthly_vwap_cross,
+    check_monthly_vwap_sweep_reclaim, and check_symbol (via _load_tf_data)
+    each called fetch_ohlcv_safe independently — up to 4 separate exchange
+    calls per symbol per cycle, several of them for the IDENTICAL
+    (symbol, timeframe) pair (e.g. MONTHLY_VWAP_TIMEFRAME is fetched by both
+    the monthly-cross and the monthly-sweep/reclaim checks with the exact
+    same limit). fetch_ohlcv_cached() now wraps fetch_ohlcv_safe with a
+    per-scan-cycle cache keyed by (symbol, timeframe): the first caller for
+    a given pair fetches, later callers in the same cycle reuse the result
+    (slicing down if they need fewer candles than what's cached). The cache
+    is cleared at the top of every scan cycle so data always reflects the
+    latest fetch for that cycle. With default settings this cuts fetches
+    per symbol per cycle from 4 down to ~2.
+
+Carried over from v5 (three fixes on top of v4's four):
+
+  FIX 5 — Cooldown was direction-blind:
 
   FIX 5 — Cooldown was direction-blind:
     Previously cooldown_key = f"{symbol}|{fired_tf}" ignored direction, so a
@@ -211,6 +230,38 @@ def fetch_ohlcv_safe(symbol, timeframe, limit, retries=2):
             return None
 
 
+# --- FIX 8 state: per-scan-cycle OHLCV cache keyed by (symbol, timeframe).
+# Cleared once at the top of every scan cycle in run_bot() so data always
+# reflects that cycle's fetch, never a stale prior cycle.
+ohlcv_cache = {}
+
+
+def clear_ohlcv_cache():
+    ohlcv_cache.clear()
+
+
+def fetch_ohlcv_cached(symbol, timeframe, limit, retries=2):
+    """FIX 8: wraps fetch_ohlcv_safe with a per-scan-cycle cache keyed by
+    (symbol, timeframe). Several checks (Diamond, Monthly VWAP Cross, Monthly
+    VWAP Reclaim, Entry) request the same symbol/timeframe — sometimes with
+    the exact same limit, sometimes a smaller one — within a single scan
+    cycle. The first call for a given (symbol, timeframe) in a cycle hits the
+    exchange and caches the result; later calls in the same cycle reuse it,
+    slicing to the most recent `limit` candles if they need fewer than what
+    is cached. If a later call needs MORE candles than what's cached, it
+    fetches fresh (at the larger limit) and replaces the cache entry. A
+    failed fetch (None) is not cached, so the next caller will retry it."""
+    key = (symbol, timeframe)
+    cached = ohlcv_cache.get(key)
+    if cached is not None and cached["limit"] >= limit:
+        data = cached["data"]
+        return data[-limit:] if limit < len(data) else data
+    data = fetch_ohlcv_safe(symbol, timeframe, limit, retries=retries)
+    if data is not None:
+        ohlcv_cache[key] = {"limit": limit, "data": data}
+    return data
+
+
 def normalize_base_asset(base: str) -> str:
     if not base:
         return base
@@ -387,7 +438,7 @@ def refresh_htf_cache(symbols):
 
 
 def _load_tf_data(symbol, timeframe):
-    ohlcv = fetch_ohlcv_safe(symbol, timeframe, max(200, ATR_LEN * 4))
+    ohlcv = fetch_ohlcv_cached(symbol, timeframe, max(200, ATR_LEN * 4))
     if ohlcv is None or len(ohlcv) < ATR_LEN * 3:
         return None
 
@@ -586,7 +637,7 @@ def check_symbol(symbol):
 
 def check_monthly_vwap_cross(symbol):
     """STRONG signal: EMA_MID crossing the monthly (month-to-date) VWAP."""
-    ohlcv = fetch_ohlcv_safe(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
+    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
     if ohlcv is None or len(ohlcv) < 10:
         return
 
@@ -658,7 +709,7 @@ def get_kz_hour_range(ohlcv, day_offset, start_h, end_h):
 
 def check_liquidity_sweep(symbol, timeframe):
     """STRONG signal — Diamond: Judas Swing liquidity-sweep logic (unchanged)."""
-    ohlcv = fetch_ohlcv_safe(symbol, timeframe, 300)
+    ohlcv = fetch_ohlcv_cached(symbol, timeframe, 300)
     if ohlcv is None or len(ohlcv) < DIAMOND_VOL_LEN + 5:
         return
 
@@ -744,7 +795,7 @@ def check_monthly_vwap_sweep_reclaim(symbol):
     monthly series vs. the entry-TF series whenever they're not the same
     timeframe — the ms-based window fixes that regardless of the two TFs.
     """
-    ohlcv = fetch_ohlcv_safe(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
+    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
     if ohlcv is None or len(ohlcv) < 10:
         return
 
@@ -866,7 +917,7 @@ def run_bot():
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v5 (Cairo KZ, 7 fixes)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v6 (Cairo KZ, 8 fixes)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
@@ -878,6 +929,10 @@ def run_bot():
 
     while True:
         loop_start = time.time()
+
+        # FIX 8: fresh cache each cycle so all checks within THIS cycle share
+        # fetches, but nothing carries over stale into the next cycle.
+        clear_ohlcv_cache()
 
         try:
             for symbol in symbols:
