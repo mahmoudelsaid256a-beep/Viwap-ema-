@@ -1,55 +1,31 @@
 """
-EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v4 (fixes applied)
+EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v5 (fixes applied)
 -------------------------------------------------------------------------
-Same core entry logic as before, PLUS four fixes:
+Same core entry logic as v4, PLUS three additional fixes:
 
-  FIX 1 — Readiness persistence (kills sideways flip-flop noise):
-    Readiness (EMA9 vs EMA13 agreement between the two entry TFs) must now
-    hold in the SAME direction for READINESS_MIN_PERSIST consecutive CLOSED
-    candles on BOTH TFs before an entry can fire — not just be true on the
-    single candle where the VWAP cross happens. A readiness that just flipped
-    (i.e. flip-flopping inside a sideways range) no longer qualifies.
+  FIX 5 — Cooldown was direction-blind:
+    Previously cooldown_key = f"{symbol}|{fired_tf}" ignored direction, so a
+    BUY signal would block a genuine, opposite-direction SELL signal on the
+    same symbol/timeframe until the cooldown expired — even on a real trend
+    reversal. Cooldown key now includes fired_dir, so opposite-direction
+    signals are never blocked by each other; only repeats of the SAME
+    direction are throttled.
 
-  FIX 2 — VWAP data-gap alerting:
-    If the Session VWAP (per entry TF) or the Monthly VWAP comes back as
-    None/unavailable for VWAP_GAP_ALERT_THRESHOLD consecutive CLOSED candles
-    in a row, the bot now sends an explicit Telegram warning ("VWAP data gap")
-    instead of staying silent the same way it would for "no signal this
-    candle". It also sends a one-time "recovered" message once data resumes.
-    Counting is de-duplicated by candle timestamp so it can't over-count
-    from repeated polling of the same still-open candle.
+  FIX 6 — Missing None-guard on atr_avg[i] at the actual fired candle:
+    FIX 4 (v4) allows the confirming cross to be found at an index `i` that
+    is earlier than the latest closed candle (i_low/i_high). The old code
+    only checked atr_avg at i_low/i_high, not at the actual candle `i` where
+    the signal fires — if atr_avg[i] happened to be None there, atr_ok's
+    comparison would raise a TypeError, get silently swallowed by the
+    outer try/except in the main loop, and the entry would vanish with no
+    alert. Now atr_avg[i] (and atr[i]) are explicitly checked before use.
 
-  FIX 3 — Case 2 (Monthly VWAP sweep/reclaim) window widened:
-    Previously the EMA13 x Session VWAP confirmation had to land on the EXACT
-    same candle as the Monthly VWAP sweep/reclaim candle — that's overly
-    strict and made this STRONG signal fire very rarely. Now the EMA13 x
-    Session VWAP cross is allowed to confirm up to MVWAP_RECLAIM_MAX_OFFSET
-    candles AFTER the sweep/reclaim candle (same direction), not just on it.
-    The signal fires on the candle where the confirming cross actually
-    happens, so it still only fires once per setup.
-
-  FIX 4 — Case: MEDIUM Session VWAP entry missed when readiness flips AND
-    the VWAP cross happen on the SAME candle (fast sweep moves):
-    Previously check_symbol() only looked for the EMA13xVWAP / EMA9xVWAP
-    cross on the exact latest closed candle (i_low / i_high). But FIX 1's
-    persistence check requires the readiness direction to be stable for
-    READINESS_MIN_PERSIST candles ENDING at that same candle. In a fast
-    sweep/reversal, the EMA9/EMA13 flip and the EMA13/EMA9 x VWAP cross
-    often land on the exact same candle — so on that candle, readiness has
-    NOT persisted yet (the flip just happened), and by the next candle the
-    cross itself is already in the past. Net effect: the signal silently
-    disappears forever for that setup — which is exactly what happened on
-    the BTCUSDT 1h sweep in the chart (EMA13 crossed under Session VWAP,
-    confirmed by a rejection wick, but no Telegram alert fired).
-    Fix: same idea as FIX 3 — widen the window. Once persisted readiness is
-    established on the LATEST closed candle, we now look back up to
-    READINESS_CROSS_MAX_OFFSET candles for the confirming EMA13/EMA9 x VWAP
-    cross in the same direction, instead of requiring it on the exact same
-    candle as "now". The signal still only fires once thanks to the
-    per-(symbol, tf) cooldown keyed off the cross candle's own timestamp.
-
-Everything else (Diamond kill-zone sweep, dual-listing filter, hardening /
-auto-restart, Cairo kill-zone timing) is unchanged from the previous build.
+  FIX 7 — Monthly VWAP sweep/reclaim offset was candle-index based, which
+    silently breaks if MVWAP_RECLAIM_ENTRY_TF != MONTHLY_VWAP_TIMEFRAME
+    (an index offset of N candles means a different amount of real time on
+    each series). The lookback window is now expressed and compared in
+    milliseconds, computed from the monthly-TF candle duration, so it stays
+    correct regardless of whether the two timeframes match.
 
 SIGNAL STRENGTH TIERS:
     STRONG  -> Diamond (Liquidity Sweep), Monthly VWAP Cross, Monthly VWAP Reclaim
@@ -106,8 +82,11 @@ READINESS_CROSS_MAX_OFFSET = int(os.environ.get("READINESS_CROSS_MAX_OFFSET", "2
 # before the bot sends an explicit "data gap" warning (instead of silence).
 VWAP_GAP_ALERT_THRESHOLD = int(os.environ.get("VWAP_GAP_ALERT_THRESHOLD", "5"))
 
-# --- FIX 3: how many candles AFTER the Monthly VWAP sweep/reclaim candle the
-# confirming EMA13 x Session VWAP cross is still allowed to land on.
+# --- FIX 3 / FIX 7: how many candles AFTER the Monthly VWAP sweep/reclaim
+# candle the confirming EMA13 x Session VWAP cross is still allowed to land
+# on. Expressed in units of MONTHLY_VWAP_TIMEFRAME candles; internally
+# converted to milliseconds (FIX 7) so it stays correct even when
+# MVWAP_RECLAIM_ENTRY_TF differs from MONTHLY_VWAP_TIMEFRAME.
 MVWAP_RECLAIM_MAX_OFFSET = int(os.environ.get("MVWAP_RECLAIM_MAX_OFFSET", "2"))
 
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "60"))
@@ -544,6 +523,14 @@ def check_symbol(symbol):
     if fired_tf is None:
         return
 
+    # FIX 6: the fired candle `i` can be earlier than i_low/i_high (thanks to
+    # FIX 4's lookback window). atr_avg[i_low]/[i_high] being non-None does
+    # NOT guarantee atr[i]/atr_avg[i] are non-None too — check explicitly at
+    # the actual fired index, or atr_ok's comparison below could raise and
+    # get silently swallowed by the caller's try/except.
+    if data["atr"][i] is None or data["atr_avg"][i] is None:
+        return
+
     fired_dir = readiness_dir
     atr_ok = data["atr"][i] >= data["atr_avg"][i] * ATR_MULT
 
@@ -554,7 +541,11 @@ def check_symbol(symbol):
     else:
         vol_ok = True
 
-    cooldown_key = f"{symbol}|{fired_tf}"
+    # FIX 5: cooldown key now includes direction. Previously a BUY signal
+    # would block a genuine opposite-direction SELL on the same symbol/TF
+    # until the cooldown expired, even on a real reversal. Same-direction
+    # repeats are still throttled as before.
+    cooldown_key = f"{symbol}|{fired_tf}|{fired_dir}"
     now_ms = data["closed"][i][0]
     last_ms = last_signal_time.get(cooldown_key)
     cooldown_ok = last_ms is None or (now_ms - last_ms) >= COOLDOWN_MINUTES * 60 * 1000
@@ -725,6 +716,18 @@ def check_liquidity_sweep(symbol, timeframe):
     save_state()
 
 
+def _timeframe_to_ms(timeframe: str) -> int:
+    """Converts a ccxt-style timeframe string ('1h', '15m', '4h', '1d', ...)
+    into milliseconds. Used by FIX 7 to express the sweep/reclaim lookback
+    window in real time rather than raw candle-index offsets, so it stays
+    correct even when MVWAP_RECLAIM_ENTRY_TF differs from
+    MONTHLY_VWAP_TIMEFRAME."""
+    units = {"m": 60_000, "h": 3_600_000, "d": 86_400_000, "w": 604_800_000}
+    unit = timeframe[-1]
+    amount = int(timeframe[:-1])
+    return amount * units[unit]
+
+
 def check_monthly_vwap_sweep_reclaim(symbol):
     """STRONG signal — Diamond, Case 2: Monthly VWAP sweep/rejection + reclaim.
 
@@ -733,6 +736,13 @@ def check_monthly_vwap_sweep_reclaim(symbol):
     the sweep candle itself OR up to MVWAP_RECLAIM_MAX_OFFSET candles AFTER
     it (same direction). The signal fires on whichever candle the confirming
     cross actually happens on, so it still only fires once per setup.
+
+    FIX 7: the lookback window is now measured in milliseconds (derived from
+    MONTHLY_VWAP_TIMEFRAME candle duration) and compared against each
+    candidate sweep candle's own timestamp, instead of a raw index offset.
+    A raw index offset silently means different amounts of real time on the
+    monthly series vs. the entry-TF series whenever they're not the same
+    timeframe — the ms-based window fixes that regardless of the two TFs.
     """
     ohlcv = fetch_ohlcv_safe(symbol, MONTHLY_VWAP_TIMEFRAME, 24 * 31 + 20)
     if ohlcv is None or len(ohlcv) < 10:
@@ -779,13 +789,25 @@ def check_monthly_vwap_sweep_reclaim(symbol):
     if cross_dir_now is None:
         return
 
-    # Look back up to MVWAP_RECLAIM_MAX_OFFSET candles (in monthly-TF terms)
-    # for a sweep/reclaim in the SAME direction as the cross happening now.
+    # FIX 7: the confirming cross's own timestamp anchors the lookback
+    # window; the window width is MVWAP_RECLAIM_MAX_OFFSET expressed in
+    # MONTHLY_VWAP_TIMEFRAME candle-durations, converted to milliseconds.
+    cross_ts_now = entry_closed[j_latest][0]
+    window_ms = MVWAP_RECLAIM_MAX_OFFSET * _timeframe_to_ms(MONTHLY_VWAP_TIMEFRAME)
+
+    # Look back up to window_ms of real time for a sweep/reclaim in the SAME
+    # direction as the cross happening now.
     matched_sweep = None
-    for offset in range(0, MVWAP_RECLAIM_MAX_OFFSET + 1):
-        sidx = i_latest - offset
-        if sidx < 0 or sidx not in valid_idx:
+    for sidx in reversed(valid_idx):
+        if sidx > i_latest:
             continue
+        candle_ts = closed[sidx][0]
+        age_ms = cross_ts_now - candle_ts
+        if age_ms < 0:
+            continue
+        if age_ms > window_ms:
+            break  # valid_idx scanned newest-first; older candles only get further out of range
+
         ts, o, h, l, c, v = closed[sidx]
         mvwap = mvwap_series[sidx]
         bull_sweep = l < mvwap and c > mvwap
@@ -844,7 +866,7 @@ def run_bot():
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v4 (Cairo KZ, 4 fixes)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v5 (Cairo KZ, 7 fixes)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
