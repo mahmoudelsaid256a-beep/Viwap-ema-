@@ -118,13 +118,11 @@ MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "15m")
 # ------------------------------------------------------------
 
 exchange = ccxt.mexc({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-binance_exchange = ccxt.binanceusdm({"enableRateLimit": True})
 
 last_signal_time = {}
 htf_cache = {}
 fail_counts = {}
 last_known_symbols = []
-last_known_binance_symbols = None
 
 # --- FIX 2 state: tracks consecutive-missing-VWAP counts per (kind|tf|symbol) key
 vwap_gap_state = {}
@@ -237,38 +235,15 @@ def fetch_ohlcv_cached(symbol, timeframe, limit, retries=2):
     return data
 
 
-def normalize_base_asset(base: str) -> str:
-    if not base:
-        return base
-    return re.sub(r"^(1000000|100000|10000|1000|1M|1B)", "", base.upper())
-
-
-def get_binance_usdt_bases(retries=2):
-    global last_known_binance_symbols
-    for attempt in range(retries):
-        try:
-            markets = binance_exchange.load_markets()
-            bases = set()
-            for symbol, market in markets.items():
-                if market.get("quote") == "USDT" and market.get("swap") and market.get("active") and market.get("linear"):
-                    base = market.get("base")
-                    if base:
-                        bases.add(normalize_base_asset(base))
-            if bases:
-                last_known_binance_symbols = bases
-                return bases
-        except Exception as e:
-            print(f"[Binance Symbol Fetch Error] attempt {attempt + 1}/{retries}: {e}")
-            time.sleep(2 * (attempt + 1))
-
-    if last_known_binance_symbols:
-        print("[Binance Symbol Fetch] All attempts failed — reusing last known Binance base-asset set.")
-        return last_known_binance_symbols
-    print("[Binance Symbol Fetch] All attempts failed and no fallback set exists yet.")
-    return None
-
-
 def get_top_usdt_symbols(n: int, retries=3):
+    """Top N USDT perpetuals on MEXC by 24h quote volume — MEXC-only, no
+    cross-check against Binance. The previous version required every symbol
+    to ALSO be listed as a USDT perp on Binance before it would use it; if
+    that Binance lookup failed for any reason (network hiccup, rate limit,
+    Binance-side issue) there was no MEXC-only fallback, so the whole
+    symbol list came back empty and the bot silently monitored 0 symbols
+    forever. That cross-check is removed — this now just ranks MEXC's own
+    active linear USDT-perp markets by volume and takes the top N."""
     global last_known_symbols
     for attempt in range(retries):
         try:
@@ -279,23 +254,11 @@ def get_top_usdt_symbols(n: int, retries=3):
                 if market.get("quote") == "USDT" and market.get("swap") and market.get("active") and market.get("linear"):
                     ticker = tickers.get(symbol)
                     if ticker and ticker.get("quoteVolume"):
-                        base = normalize_base_asset(market.get("base", ""))
-                        usdt_perp.append((symbol, ticker["quoteVolume"], base))
+                        usdt_perp.append((symbol, ticker["quoteVolume"]))
             usdt_perp.sort(key=lambda x: x[1], reverse=True)
 
-            binance_bases = get_binance_usdt_bases()
-            if binance_bases is None:
-                if last_known_symbols:
-                    print("[Cross-check] Binance unavailable — reusing last known FILTERED symbol list (not unfiltered MEXC data).")
-                    return last_known_symbols
-                print("[Cross-check] Binance unavailable and no filtered fallback list exists yet — returning empty list this cycle.")
-                return []
-
-            before = len(usdt_perp)
-            usdt_perp = [(s, v, b) for s, v, b in usdt_perp if b in binance_bases]
-            print(f"[Cross-check] {before} MEXC USDT perps -> {len(usdt_perp)} with a base asset also listed on Binance")
-
             symbols = [s[0] for s in usdt_perp[:n]]
+            print(f"[Symbol Refresh] {len(usdt_perp)} active MEXC USDT perps found -> top {len(symbols)} by volume selected")
             if symbols:
                 last_known_symbols = symbols
                 return symbols
