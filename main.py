@@ -1,7 +1,7 @@
 """
-EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v3 (fixes applied)
+EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v4 (fixes applied)
 -------------------------------------------------------------------------
-Same core entry logic as before, PLUS three fixes:
+Same core entry logic as before, PLUS four fixes:
 
   FIX 1 — Readiness persistence (kills sideways flip-flop noise):
     Readiness (EMA9 vs EMA13 agreement between the two entry TFs) must now
@@ -27,6 +27,26 @@ Same core entry logic as before, PLUS three fixes:
     candles AFTER the sweep/reclaim candle (same direction), not just on it.
     The signal fires on the candle where the confirming cross actually
     happens, so it still only fires once per setup.
+
+  FIX 4 — Case: MEDIUM Session VWAP entry missed when readiness flips AND
+    the VWAP cross happen on the SAME candle (fast sweep moves):
+    Previously check_symbol() only looked for the EMA13xVWAP / EMA9xVWAP
+    cross on the exact latest closed candle (i_low / i_high). But FIX 1's
+    persistence check requires the readiness direction to be stable for
+    READINESS_MIN_PERSIST candles ENDING at that same candle. In a fast
+    sweep/reversal, the EMA9/EMA13 flip and the EMA13/EMA9 x VWAP cross
+    often land on the exact same candle — so on that candle, readiness has
+    NOT persisted yet (the flip just happened), and by the next candle the
+    cross itself is already in the past. Net effect: the signal silently
+    disappears forever for that setup — which is exactly what happened on
+    the BTCUSDT 1h sweep in the chart (EMA13 crossed under Session VWAP,
+    confirmed by a rejection wick, but no Telegram alert fired).
+    Fix: same idea as FIX 3 — widen the window. Once persisted readiness is
+    established on the LATEST closed candle, we now look back up to
+    READINESS_CROSS_MAX_OFFSET candles for the confirming EMA13/EMA9 x VWAP
+    cross in the same direction, instead of requiring it on the exact same
+    candle as "now". The signal still only fires once thanks to the
+    per-(symbol, tf) cooldown keyed off the cross candle's own timestamp.
 
 Everything else (Diamond kill-zone sweep, dual-listing filter, hardening /
 auto-restart, Cairo kill-zone timing) is unchanged from the previous build.
@@ -75,6 +95,12 @@ COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES", "15"))
 # --- FIX 1: readiness must persist for N consecutive closed candles on
 # BOTH entry TFs, in the same direction, before an entry is allowed to fire.
 READINESS_MIN_PERSIST = int(os.environ.get("READINESS_MIN_PERSIST", "2"))
+
+# --- FIX 4: how many candles BACK from "now" the confirming EMA13/EMA9 x
+# VWAP cross is still allowed to have happened on, once readiness has
+# persisted on the latest closed candle. Handles the case where the EMA
+# flip (readiness) and the VWAP cross land on the exact same fast candle.
+READINESS_CROSS_MAX_OFFSET = int(os.environ.get("READINESS_CROSS_MAX_OFFSET", "2"))
 
 # --- FIX 2: how many consecutive CLOSED candles a VWAP value can be missing
 # before the bot sends an explicit "data gap" warning (instead of silence).
@@ -439,11 +465,33 @@ def _persisted_direction(ema_fast, ema_mid, idx, min_persist):
     return None
 
 
+def _cross_within_window(ema_series, vwap_series, idx, direction, max_offset):
+    """FIX 4: looks for an EMA x VWAP cross in `direction`, on the candle at
+    `idx` itself OR up to `max_offset` candles BEFORE it. Returns the index
+    of the candle where the cross actually happened, or None if no matching
+    cross is found in the window. This lets the entry still fire when the
+    EMA9/EMA13 flip (readiness) and the EMA x VWAP cross land on the exact
+    same fast candle, in which case the persistence check only confirms
+    readiness one or more candles later than the cross itself."""
+    for offset in range(0, max_offset + 1):
+        i = idx - offset
+        if i - 1 < 0:
+            continue
+        d = _cross(ema_series[i - 1], vwap_series[i - 1], ema_series[i], vwap_series[i])
+        if d == direction:
+            return i
+    return None
+
+
 def check_symbol(symbol):
     """
     Readiness (EMA9 vs EMA13 agreeing on both TFs, now required to PERSIST
     for READINESS_MIN_PERSIST closed candles — FIX 1) gates the Entry
-    (EMA13 x VWAP on the low TF, EMA9 x VWAP on the high TF).
+    (EMA13 x VWAP on the low TF, EMA9 x VWAP on the high TF). FIX 4: the
+    confirming VWAP cross is allowed to have happened up to
+    READINESS_CROSS_MAX_OFFSET candles before "now", not only on the exact
+    latest closed candle — this catches the case where the EMA flip and the
+    VWAP cross both land on the same fast candle.
     """
     low = _load_tf_data(symbol, ENTRY_LOW_TF)
     high = low if ENTRY_HIGH_TF == ENTRY_LOW_TF else _load_tf_data(symbol, ENTRY_HIGH_TF)
@@ -463,32 +511,40 @@ def check_symbol(symbol):
         note_vwap_status(f"SESSION|{ENTRY_HIGH_TF}|{symbol}", high["closed"][i_high][0], high["vwap"][i_high] is None)
 
     # FIX 1: readiness must be a STABLE direction over the persistence window
-    # on BOTH TFs, not just true on this single candle.
+    # on BOTH TFs, evaluated as of the LATEST closed candle, not just true on
+    # this single candle.
     low_state = _persisted_direction(low["ema9"], low["ema13"], i_low, READINESS_MIN_PERSIST)
     high_state = _persisted_direction(high["ema9"], high["ema13"], i_high, READINESS_MIN_PERSIST)
     if low_state is None or high_state is None or low_state != high_state:
         return
     readiness_dir = low_state
 
-    entry_low_dir = _cross(
-        low["ema13"][i_low - 1], low["vwap"][i_low - 1],
-        low["ema13"][i_low], low["vwap"][i_low],
+    # FIX 4: search back up to READINESS_CROSS_MAX_OFFSET candles for the
+    # confirming EMA13/EMA9 x VWAP cross in the readiness direction, instead
+    # of requiring it on the exact latest closed candle.
+    cross_idx_low = _cross_within_window(
+        low["ema13"], low["vwap"], i_low, readiness_dir, READINESS_CROSS_MAX_OFFSET
     )
-    entry_high_dir = _cross(
-        high["ema9"][i_high - 1], high["vwap"][i_high - 1],
-        high["ema9"][i_high], high["vwap"][i_high],
+    cross_idx_high = _cross_within_window(
+        high["ema9"], high["vwap"], i_high, readiness_dir, READINESS_CROSS_MAX_OFFSET
     )
 
-    fired_tf, fired_dir, data = None, None, None
-    if entry_low_dir == readiness_dir:
-        fired_tf, fired_dir, data = ENTRY_LOW_TF, entry_low_dir, low
-    elif entry_high_dir == readiness_dir:
-        fired_tf, fired_dir, data = ENTRY_HIGH_TF, entry_high_dir, high
+    fired_tf, data, i = None, None, None
+    # Prefer whichever cross happened more recently if both TFs qualify.
+    if cross_idx_low is not None and cross_idx_high is not None:
+        if cross_idx_low >= cross_idx_high:
+            fired_tf, data, i = ENTRY_LOW_TF, low, cross_idx_low
+        else:
+            fired_tf, data, i = ENTRY_HIGH_TF, high, cross_idx_high
+    elif cross_idx_low is not None:
+        fired_tf, data, i = ENTRY_LOW_TF, low, cross_idx_low
+    elif cross_idx_high is not None:
+        fired_tf, data, i = ENTRY_HIGH_TF, high, cross_idx_high
 
     if fired_tf is None:
         return
 
-    i = len(data["closed"]) - 1
+    fired_dir = readiness_dir
     atr_ok = data["atr"][i] >= data["atr_avg"][i] * ATR_MULT
 
     if ENABLE_VOL_FILTER:
@@ -788,7 +844,7 @@ def run_bot():
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v3 (Cairo KZ, 3 fixes)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — hardened build v4 (Cairo KZ, 4 fixes)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
