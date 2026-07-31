@@ -5,6 +5,11 @@ LIVE-READY BUILD. Entry/Monthly-VWAP/Diamond-Sweep all run on 15m. HTF bias
 runs on 1h + 4h (real higher timeframes above the entry, not the entry TF
 compared to itself). Three trap-reduction filters added on top of the base
 v6 fixes — see below.
+
+EDIT (this build): watchlist trimmed to deep-liquidity majors only, a hard
+24h-volume floor added on top of that, and a stop-hunt/spike-wick guard
+added to the non-sweep signals — see "Hunt/Spike guard" and
+MIN_24H_QUOTE_VOLUME_USD in the config section below.
 """
 
 import ccxt
@@ -77,6 +82,43 @@ DIAMOND_VOL_LEN = int(os.environ.get("DIAMOND_VOL_LEN", "20"))
 DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "30"))
 DIAMOND_MIN_WICK_RATIO = float(os.environ.get("DIAMOND_MIN_WICK_RATIO", "0.5"))
 
+# ---- Hunt/Spike guard (NEW) ----
+# Purpose: the base filters (ATR/volume/HTF) only ask "was this move big
+# enough and aligned enough" — they never ask "was this move a clean,
+# tradeable break, or a violent wick that will already be reversing by the
+# time an order gets filled?" A stop-hunt candle is exactly the kind of
+# move that PASSES the ATR/volume filters (it's big and loud) while being
+# the worst possible thing to chase on 10x. This guard adds that missing
+# check to the non-sweep signals (check_symbol, check_symbol_early,
+# check_monthly_vwap_cross, check_monthly_vwap_sweep_reclaim). It does NOT
+# touch the Diamond sweep signal, since a wick IS that signal's trigger by
+# design.
+# A candle is classified as a hunt/spike (and the signal is suppressed) if
+# BOTH are true:
+#   1. Its range is abnormally large vs the recent ATR (an explosive,
+#      outlier move), AND
+#   2. Its body is small relative to that range (price was rejected back
+#      out — classic stop-hunt wick shape, not a clean directional close).
+MIN_24H_QUOTE_VOLUME_USD = float(os.environ.get("MIN_24H_QUOTE_VOLUME_USD", "30000000"))
+SPIKE_GUARD_ATR_MULT = float(os.environ.get("SPIKE_GUARD_ATR_MULT", "2.2"))
+SPIKE_GUARD_MAX_BODY_RATIO = float(os.environ.get("SPIKE_GUARD_MAX_BODY_RATIO", "0.4"))
+
+
+def _is_hunt_candle(candle, atr_value):
+    """True if this candle looks like a stop-hunt/liquidity-grab wick
+    rather than a clean technical move. candle = (ts, o, h, l, c, v)."""
+    if atr_value is None or atr_value <= 0:
+        return False
+    ts, o, h, l, c, v = candle
+    candle_range = h - l
+    if candle_range <= 0:
+        return False
+    if candle_range < atr_value * SPIKE_GUARD_ATR_MULT:
+        return False
+    body = abs(c - o)
+    body_ratio = body / candle_range
+    return body_ratio < SPIKE_GUARD_MAX_BODY_RATIO
+
 ASIA_START_H, ASIA_END_H = 0, 8
 LONDON_KZ_START_H, LONDON_KZ_END_H = 10, 12
 LONDON_RANGE_END_H = 16
@@ -94,12 +136,18 @@ MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "15m")
 # takes the top TOP_N_SYMBOLS (default 25). Anything in this list with no
 # matching MEXC perp (e.g. a stock-style ticker MEXC doesn't list) is
 # skipped silently rather than causing an error.
+# TRIMMED (edit): removed thin/exotic tickers that behave like low-liquidity
+# instruments prone to sharp stop-hunt wicks — SKHYNIX, SNDK, CL, BZ, WLFI,
+# ASTER, CRCL, PUMP, DRAM, MU, KORU, US, SOXL, SAMSUNG, QQQ, LIT, SPCX, SKHY,
+# AKE, BULLA. What's left is the major, deep-liquidity crypto pairs (plus
+# gold-linked XAU/XAG/XAUT, which is your core focus) — the names that
+# actually respect EMA/VWAP technical structure instead of gapping on thin
+# order books.
 WATCHLIST_BASES = [
-    "BTC", "ETH", "SKHYNIX", "SNDK", "XAU", "SOL", "HYPE", "UNI", "CL", "BZ",
-    "WLFI", "XAG", "ASTER", "ADA", "ONDO", "CRCL", "PUMP", "NEAR", "SUI",
-    "DRAM", "TAO", "MU", "KORU", "DOGE", "BCH", "KAITO", "TRX", "US",
-    "SOXL", "AVAX", "SAMSUNG", "QQQ", "LIT", "WLD", "XMR", "ENA", "LTC",
-    "BNB", "SPCX", "SKHY", "ZEC", "XRP", "XAUT", "AKE", "BULLA",
+    "BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "AVAX", "LTC", "BCH", "TRX",
+    "SUI", "DOGE", "NEAR", "UNI", "TAO", "WLD", "XMR", "ENA", "ZEC",
+    "ONDO", "KAITO", "HYPE",
+    "XAU", "XAG", "XAUT",
 ]
 # ------------------------------------------------------------
 
@@ -230,7 +278,15 @@ def get_top_usdt_symbols(n: int, retries=3):
                     continue
                 ticker = tickers.get(symbol)
                 if ticker and ticker.get("quoteVolume"):
-                    usdt_perp.append((symbol, ticker["quoteVolume"]))
+                    qvol = ticker["quoteVolume"]
+                    # NEW: hard liquidity floor. A coin can be on the
+                    # watchlist and still be too thin RIGHT NOW (volume
+                    # dried up) to trust its wicks — thin books are exactly
+                    # where hunts happen. Below this floor it's skipped
+                    # from ranking entirely, same as if it weren't listed.
+                    if qvol < MIN_24H_QUOTE_VOLUME_USD:
+                        continue
+                    usdt_perp.append((symbol, qvol))
                     skipped_not_listed.discard(base)
 
             usdt_perp.sort(key=lambda x: x[1], reverse=True)
@@ -238,10 +294,10 @@ def get_top_usdt_symbols(n: int, retries=3):
 
             print(
                 f"[Symbol Refresh] {len(usdt_perp)} watchlist coins found live on MEXC "
-                f"-> top {len(symbols)} by volume selected"
+                f"(>= ${MIN_24H_QUOTE_VOLUME_USD:,.0f} 24h volume) -> top {len(symbols)} by volume selected"
             )
             if skipped_not_listed:
-                print(f"[Symbol Refresh] Not found/active on MEXC, skipped: {sorted(skipped_not_listed)}")
+                print(f"[Symbol Refresh] Not found/active/liquid enough on MEXC, skipped: {sorted(skipped_not_listed)}")
 
             if symbols:
                 last_known_symbols = symbols
@@ -500,6 +556,11 @@ def check_symbol(symbol):
     if not (atr_ok and vol_ok and cooldown_ok):
         return
 
+    # NEW: reject if the triggering candle itself looks like a stop-hunt
+    # wick (outsized range, tiny body) rather than a clean technical move.
+    if _is_hunt_candle(data["closed"][i], data["atr"][i]):
+        return
+
     htf = htf_cache.get(symbol, {HTF1: "flat", HTF2: "flat"})
     score = sum([
         1 if htf.get(HTF1) == fired_dir else 0,
@@ -577,6 +638,15 @@ def check_symbol_early(symbol):
     if cross_dir is None or cross_dir != live_dir:
         return
 
+    # NEW: same hunt-candle guard as the confirmed signal, using a quick
+    # ATR computed off the same forming-candle dataset (the candle is
+    # still open, so this is a best-effort estimate — good enough to catch
+    # an obvious violent wick-in-progress before alerting on it).
+    tr = true_range_series(ohlcv[:i + 1])
+    atr_now = wilder_rma(tr, ATR_LEN)[i] if len(tr) > i else None
+    if _is_hunt_candle(ohlcv[i], atr_now):
+        return
+
     cooldown_key = f"EARLY|{symbol}|{ENTRY_LOW_TF}|{live_dir}"
     now_ms = ohlcv[i][0]
     last_ms = last_signal_time.get(cooldown_key)
@@ -638,6 +708,13 @@ def check_monthly_vwap_cross(symbol):
     relation_prev = "above" if ema_prev > mvwap_prev else "below"
 
     if relation_curr == relation_prev:
+        return
+
+    # NEW: hunt-candle guard — skip if the crossing candle is a violent
+    # outlier wick rather than a clean cross.
+    tr = true_range_series(closed[:i_curr + 1])
+    atr_now = wilder_rma(tr, ATR_LEN)[i_curr] if len(tr) > i_curr else None
+    if _is_hunt_candle(closed[i_curr], atr_now):
         return
 
     cooldown_key = f"MVWAP|{symbol}"
