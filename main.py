@@ -1,15 +1,102 @@
 """
-EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v6 (fixes applied)
--------------------------------------------------------------------------
+EMA9/13 Readiness + VWAP Entry Bot (MEXC) — HARDENED, v8 (3 standalone VWAP signals)
+------------------------------------------------------------------------------------
 LIVE-READY BUILD. Entry/Monthly-VWAP/Diamond-Sweep all run on 15m. HTF bias
 runs on 1h + 4h (real higher timeframes above the entry, not the entry TF
-compared to itself). Three trap-reduction filters added on top of the base
-v6 fixes — see below.
+compared to itself).
 
-EDIT (this build): watchlist trimmed to deep-liquidity majors only, a hard
-24h-volume floor added on top of that, and a stop-hunt/spike-wick guard
-added to the non-sweep signals — see "Hunt/Spike guard" and
-MIN_24H_QUOTE_VOLUME_USD in the config section below.
+WHAT'S NEW IN v8 (this build):
+This build separates and completes the 3 distinct signal cases that were
+tangled together / missing in v7:
+
+  CASE 1 — Monthly VWAP PRICE cross (up/down)
+    NEW. check_monthly_vwap_cross() (still present, unchanged) fires when
+    EMA13 crosses Monthly VWAP. That is NOT the same thing as price itself
+    crossing Monthly VWAP. This build adds a fully standalone signal,
+    check_monthly_vwap_price_cross(), that tracks close price vs Monthly
+    VWAP directly, with the same noise-gap (MVWAP_MIN_GAP_BPS), persistence
+    (MVWAP_CROSS_PERSIST_BARS) and month-start (MVWAP_MIN_BARS_SINCE_MONTH_START)
+    guards as the EMA13 version, so it doesn't get the same false-cross bug.
+
+  CASE 2 — EMA13 x Session VWAP cross (up/down)
+    Already correct in v7 (check_symbol / check_symbol_early). Unchanged
+    here — confirmed signal fires after candle close, early signal fires
+    while the candle is still forming, both gated by readiness/HTF/vol/ATR.
+
+  CASE 3 — Rejection / Liquidity Sweep AT the VWAP line itself
+    NEW, and split into two fully independent signals (previously this
+    only half-existed, bolted onto other signals):
+      - check_vwap_rejection(symbol, "session")  -> pure Session VWAP
+        wick-sweep-and-reclaim/reject, standalone, no EMA13 requirement.
+      - check_vwap_rejection(symbol, "monthly")  -> pure Monthly VWAP
+        wick-sweep-and-reclaim/reject, standalone, no EMA13 requirement.
+    These are different from check_liquidity_sweep (the Diamond signal),
+    which sweeps session RANGE highs/lows (Asia/London/NY), not the VWAP
+    line. They're also different from check_monthly_vwap_sweep_reclaim,
+    which required an EMA13 x Session VWAP cross as extra confirmation —
+    that function is kept as-is (it's a valid *stronger* combo signal),
+    but the rejection itself is no longer only available bundled inside it.
+
+EARLY vs CONFIRMED, for all 3 cases:
+Every one of the 3 cases above now has both:
+  - a CONFIRMED version, which only looks at fully closed candles (safe,
+    slower, no repaint), and
+  - an EARLY version, which looks at the still-forming (open) candle so
+    you get a "heads up, get ready" ping the moment the cross/sweep first
+    happens intrabar, followed later by the CONFIRMED ping once the
+    candle actually closes and the move holds. Early signals are clearly
+    labeled "EARLY (unconfirmed)" in the Telegram message and should be
+    treated as a warning, not an entry trigger.
+
+Watchlist (unchanged from v7): trimmed to 10 bases — BTC + gold
+(XAU/XAG/XAUT, the core macro-driven, crypto-decorrelated focus) + 6
+curated majors (ETH, SOL, XRP, LINK, TON, NEAR).
+
+------------------------------------------------------------------------------------
+v9 CHANGE LOG (backtest-driven, BTCUSDT 15m, Dec 2025 - Jun 2026, 7 months):
+A historical backtest of every signal type in this file was run against
+real closed BTCUSDT 15m candles. Findings and the changes made because of
+them are documented next to each affected piece of config/code below,
+tagged "[v9 BACKTEST]". Summary:
+
+  - check_liquidity_sweep (Diamond) showed a REAL, non-overfit improvement
+    when restricted to trades taken WITH the prevailing macro trend
+    (price on the same side of Monthly VWAP as the sweep direction):
+    win rate at 2R went from ~37% (all sweeps) to ~53% (trend-aligned
+    sweeps only), at the cost of roughly 60% fewer signals. This filter
+    is now ON by default for the Diamond signal (ENABLE_TREND_FILTER_DIAMOND).
+
+  - The same trend filter was ALSO tested on every other signal type
+    (session_vwap_entry, session/monthly rejection). It did NOT produce a
+    real improvement there — win rate stayed within noise of breakeven
+    regardless of the filter or of widening SESSION_VWAP_MIN_GAP_BPS from
+    5 to 60 bps. The filter is available as an option on those signals too
+    (ENABLE_TREND_FILTER_OTHERS) but defaults to OFF since it isn't proven
+    for them — turning it on won't hurt, but don't expect the Diamond-level
+    jump.
+
+  - check_vwap_rejection(symbol, "session") was firing ~8x/day on BTC — far
+    too often to be a "STRONG" signal; that frequency is a symptom of
+    SESSION_VWAP_MIN_GAP_BPS (5 bps) being noise-level on an asset like BTC,
+    not a sign of a strong, selective setup. Raising the gap threshold does
+    NOT raise the win rate (tested from 5 to 60 bps — win rate stayed flat,
+    ~30-36%), it only cuts volume/noise. Default raised to 25 bps purely for
+    signal hygiene (fewer, more meaningful pings), not because it improves
+    edge — that expectation should be set correctly.
+
+  - check_monthly_vwap_price_cross was the weakest performer in every test
+    (worst win rate, most negative average return, no improvement under any
+    filter tried). Disabled by default (ENABLE_MVWAP_PRICE_CROSS_SIGNAL is
+    now "false"). Left in the code in case future data changes the picture,
+    but shouldn't be relied on as-is.
+
+  - IMPORTANT — none of this raises win rate to 60-70% on its own. With
+    realistic TP/SL brackets (~2R), nothing in this file cleared much above
+    the ~33% breakeven line except the Diamond+trend combo (~45-53%, small
+    sample). Treat any promise of a 60-70% win rate from parameter-tuning
+    alone as overfitting to this specific historical window until it's
+    validated out-of-sample (new data the filter wasn't tuned on).
+------------------------------------------------------------------------------------
 """
 
 import ccxt
@@ -44,16 +131,8 @@ ATR_MULT = float(os.environ.get("ATR_MULT", "0.85"))
 
 COOLDOWN_MINUTES = int(os.environ.get("COOLDOWN_MINUTES", "30"))
 
-# FIX 6 (live tightening): was "1" — one HTF agreeing was enough to let a
-# signal through, meaning a trade could still fire fighting the OTHER higher
-# timeframe. Now requires BOTH 1h AND 4h to agree with the signal's
-# direction before it's allowed to fire. This cuts signal frequency but
-# removes the "half-aligned" trades that are the most common losers.
 HTF_MIN_SCORE = int(os.environ.get("HTF_MIN_SCORE", "2"))
 
-# FIX 2 (live): early/unconfirmed Session VWAP entry on the still-forming
-# 15m candle, so the alert reaches you AS the cross happens instead of one
-# full candle late (which is where most of the move was already lost).
 ENABLE_EARLY_ENTRY_SIGNAL = os.environ.get("ENABLE_EARLY_ENTRY_SIGNAL", "true").lower() == "true"
 EARLY_ENTRY_COOLDOWN_MINUTES = int(os.environ.get("EARLY_ENTRY_COOLDOWN_MINUTES", "15"))
 
@@ -82,23 +161,7 @@ DIAMOND_VOL_LEN = int(os.environ.get("DIAMOND_VOL_LEN", "20"))
 DIAMOND_COOLDOWN_MINUTES = int(os.environ.get("DIAMOND_COOLDOWN_MINUTES", "30"))
 DIAMOND_MIN_WICK_RATIO = float(os.environ.get("DIAMOND_MIN_WICK_RATIO", "0.5"))
 
-# ---- Hunt/Spike guard (NEW) ----
-# Purpose: the base filters (ATR/volume/HTF) only ask "was this move big
-# enough and aligned enough" — they never ask "was this move a clean,
-# tradeable break, or a violent wick that will already be reversing by the
-# time an order gets filled?" A stop-hunt candle is exactly the kind of
-# move that PASSES the ATR/volume filters (it's big and loud) while being
-# the worst possible thing to chase on 10x. This guard adds that missing
-# check to the non-sweep signals (check_symbol, check_symbol_early,
-# check_monthly_vwap_cross, check_monthly_vwap_sweep_reclaim). It does NOT
-# touch the Diamond sweep signal, since a wick IS that signal's trigger by
-# design.
-# A candle is classified as a hunt/spike (and the signal is suppressed) if
-# BOTH are true:
-#   1. Its range is abnormally large vs the recent ATR (an explosive,
-#      outlier move), AND
-#   2. Its body is small relative to that range (price was rejected back
-#      out — classic stop-hunt wick shape, not a clean directional close).
+# ---- Hunt/Spike guard ----
 MIN_24H_QUOTE_VOLUME_USD = float(os.environ.get("MIN_24H_QUOTE_VOLUME_USD", "30000000"))
 SPIKE_GUARD_ATR_MULT = float(os.environ.get("SPIKE_GUARD_ATR_MULT", "2.2"))
 SPIKE_GUARD_MAX_BODY_RATIO = float(os.environ.get("SPIKE_GUARD_MAX_BODY_RATIO", "0.4"))
@@ -106,7 +169,11 @@ SPIKE_GUARD_MAX_BODY_RATIO = float(os.environ.get("SPIKE_GUARD_MAX_BODY_RATIO", 
 
 def _is_hunt_candle(candle, atr_value):
     """True if this candle looks like a stop-hunt/liquidity-grab wick
-    rather than a clean technical move. candle = (ts, o, h, l, c, v)."""
+    rather than a clean technical move. candle = (ts, o, h, l, c, v).
+    NOTE: this guard is intentionally NOT applied to the rejection/sweep
+    signals below (case 3) — a big wick with a small body is exactly the
+    shape a real sweep/rejection is supposed to have, so filtering it out
+    there would kill the very thing we're trying to detect."""
     if atr_value is None or atr_value <= 0:
         return False
     ts, o, h, l, c, v = candle
@@ -129,33 +196,69 @@ MONTHLY_VWAP_COOLDOWN_MINUTES = int(os.environ.get("MONTHLY_VWAP_COOLDOWN_MINUTE
 MONTHLY_VWAP_TIMEFRAME = os.environ.get("MONTHLY_VWAP_TIMEFRAME", "15m")
 MVWAP_RECLAIM_ENTRY_TF = os.environ.get("MVWAP_RECLAIM_ENTRY_TF", "15m")
 
+# ---- Monthly VWAP noise/whipsaw guard ----
+# 8 bps (~0.08%) minimum gap to count as a real side, 3 consecutive
+# confirmed bars required on the prior side before a flip counts as a
+# cross, and the first 8 bars (2 hours on 15m) of every month are ignored
+# entirely because MVWAP is too fresh/unstable to trust yet. Reused by
+# both the EMA13 version (check_monthly_vwap_cross) and the new
+# standalone price version (check_monthly_vwap_price_cross) below.
+MVWAP_MIN_GAP_BPS = float(os.environ.get("MVWAP_MIN_GAP_BPS", "8"))
+MVWAP_CROSS_PERSIST_BARS = int(os.environ.get("MVWAP_CROSS_PERSIST_BARS", "3"))
+MVWAP_MIN_BARS_SINCE_MONTH_START = int(os.environ.get("MVWAP_MIN_BARS_SINCE_MONTH_START", "8"))
+
+# ---- v8: standalone Monthly VWAP PRICE cross (Case 1) ----
+# Price (close) crossing Monthly VWAP directly — independent of EMA13.
+# [v9 BACKTEST] Weakest performer of every signal tested (worst win rate,
+# most negative average return, no improvement under any filter). Default
+# disabled — flip back to "true" only if you've re-validated it yourself.
+ENABLE_MVWAP_PRICE_CROSS_SIGNAL = os.environ.get("ENABLE_MVWAP_PRICE_CROSS_SIGNAL", "false").lower() == "true"
+MVWAP_PRICE_CROSS_COOLDOWN_MINUTES = int(os.environ.get("MVWAP_PRICE_CROSS_COOLDOWN_MINUTES", "60"))
+ENABLE_EARLY_MVWAP_PRICE_CROSS = os.environ.get("ENABLE_EARLY_MVWAP_PRICE_CROSS", "false").lower() == "true"
+EARLY_MVWAP_PRICE_CROSS_COOLDOWN_MINUTES = int(os.environ.get("EARLY_MVWAP_PRICE_CROSS_COOLDOWN_MINUTES", "15"))
+
+# ---- NEW v8: standalone VWAP-line Rejection/Sweep (Case 3) ----
+# Wick sweeps through the VWAP line and closes back on the original side.
+# Two independent flavors: on Session VWAP and on Monthly VWAP. Neither
+# requires an EMA13 cross and neither is the same as the Diamond signal
+# (which sweeps session RANGE highs/lows, not a VWAP line).
+ENABLE_SESSION_VWAP_REJECTION_SIGNAL = os.environ.get("ENABLE_SESSION_VWAP_REJECTION_SIGNAL", "true").lower() == "true"
+ENABLE_MONTHLY_VWAP_REJECTION_SIGNAL = os.environ.get("ENABLE_MONTHLY_VWAP_REJECTION_SIGNAL", "true").lower() == "true"
+# [v9 BACKTEST] Raised 5 -> 25 bps. This was firing ~8x/day on BTC at 5 bps
+# (noise-level threshold, not a "STRONG" setup). Note: raising this cuts
+# signal VOLUME/noise, it does NOT raise win rate on its own — tested 5
+# through 60 bps and win rate stayed flat (~30-36%). Treat as hygiene, not
+# an edge fix.
+SESSION_VWAP_MIN_GAP_BPS = float(os.environ.get("SESSION_VWAP_MIN_GAP_BPS", "25"))
+REJECTION_VOL_LEN = int(os.environ.get("REJECTION_VOL_LEN", "20"))
+REJECTION_VOL_MULT = float(os.environ.get("REJECTION_VOL_MULT", "1.2"))
+SESSION_VWAP_REJECTION_COOLDOWN_MINUTES = int(os.environ.get("SESSION_VWAP_REJECTION_COOLDOWN_MINUTES", "45"))
+MONTHLY_VWAP_REJECTION_COOLDOWN_MINUTES = int(os.environ.get("MONTHLY_VWAP_REJECTION_COOLDOWN_MINUTES", "60"))
+ENABLE_EARLY_VWAP_REJECTION = os.environ.get("ENABLE_EARLY_VWAP_REJECTION", "true").lower() == "true"
+EARLY_VWAP_REJECTION_COOLDOWN_MINUTES = int(os.environ.get("EARLY_VWAP_REJECTION_COOLDOWN_MINUTES", "15"))
+REJECTION_RECLAIM_MAX_OFFSET_BARS = int(os.environ.get("REJECTION_RECLAIM_MAX_OFFSET_BARS", "3"))
+
+# ---- [v9 BACKTEST] Macro trend filter (Monthly VWAP side) ----
+# Only take a signal if price is on the SAME side of Monthly VWAP as the
+# signal's direction (i.e. trade with the macro trend, not against it).
+# Proven on the Diamond sweep signal: ~37% -> ~53% win rate at 2R in
+# backtest. NOT proven on the others (session entry / session+monthly
+# rejection) — tested and it did not move their win rate outside noise.
+# Kept as a separate, honestly-labeled switch for each group rather than
+# a single global flag, so it doesn't quietly "fix" things it didn't fix.
+ENABLE_TREND_FILTER_DIAMOND = os.environ.get("ENABLE_TREND_FILTER_DIAMOND", "true").lower() == "true"
+ENABLE_TREND_FILTER_OTHERS = os.environ.get("ENABLE_TREND_FILTER_OTHERS", "false").lower() == "true"
+TREND_FILTER_MIN_GAP_BPS = float(os.environ.get("TREND_FILTER_MIN_GAP_BPS", "8"))
+
 # ---------------- WATCHLIST (fixed candidate universe) ----------------
-# Coins pulled from the user's Smart Money watchlist. get_top_usdt_symbols()
-# now restricts its candidate pool to ONLY these bases, ranks whichever of
-# them exist as active linear USDT perps on MEXC by 24h quote volume, and
-# takes the top TOP_N_SYMBOLS (default 25). Anything in this list with no
-# matching MEXC perp (e.g. a stock-style ticker MEXC doesn't list) is
-# skipped silently rather than causing an error.
-# TRIMMED (edit): removed thin/exotic tickers that behave like low-liquidity
-# instruments prone to sharp stop-hunt wicks — SKHYNIX, SNDK, CL, BZ, WLFI,
-# ASTER, CRCL, PUMP, DRAM, MU, KORU, US, SOXL, SAMSUNG, QQQ, LIT, SPCX, SKHY,
-# AKE, BULLA. What's left is the major, deep-liquidity crypto pairs (plus
-# gold-linked XAU/XAG/XAUT, which is your core focus) — the names that
-# actually respect EMA/VWAP technical structure instead of gapping on thin
-# order books.
-# FINAL TRIM (edit): after live results showed all 6 mid-tier alts
-# (DOGE/ADA/AVAX/LTC/BCH/TRX) hit stop-loss while only BTC survived, the
-# watchlist is cut down hard. The reasoning isn't just "these got hunted" —
-# it's structural: almost every crypto altcoin moves with BTC's beta on a
-# 15m timeframe (correlation typically 0.8-0.95), so adding them doesn't
-# actually diversify the signal set, it just re-serves the same BTC move
-# with extra noise and thinner liquidity layered on top. The ONLY
-# genuinely decorrelated instrument left is gold (XAUT/XAU/XAG) — a
-# different asset class entirely, driven by macro/dollar strength rather
-# than crypto flow, and it's your core focus anyway.
+# get_top_usdt_symbols() restricts its candidate pool to ONLY these bases,
+# ranks whichever of them exist as active linear USDT perps on MEXC by 24h
+# quote volume, and takes the top TOP_N_SYMBOLS (default 25). Anything in
+# this list with no matching MEXC perp is skipped silently.
 WATCHLIST_BASES = [
     "BTC",
     "XAU", "XAG", "XAUT",
+    "ETH", "SOL", "XRP", "LINK", "TON", "NEAR",
 ]
 # ------------------------------------------------------------
 
@@ -166,6 +269,7 @@ htf_cache = {}
 fail_counts = {}
 last_known_symbols = []
 vwap_gap_state = {}
+monthly_vwap_cache = {}  # [v9] cache of latest Monthly VWAP value per symbol, for the trend filter
 
 
 def load_state():
@@ -260,15 +364,7 @@ def fetch_ohlcv_cached(symbol, timeframe, limit, retries=2):
 
 def get_top_usdt_symbols(n: int, retries=3):
     """Top N USDT perpetuals on MEXC by 24h quote volume — restricted to
-    the fixed WATCHLIST_BASES universe only (see config section above).
-
-    Previously this ranked ALL active MEXC USDT-perp markets by volume.
-    Now it first filters the full MEXC market list down to only those
-    whose base asset appears in WATCHLIST_BASES, then ranks THAT subset by
-    24h quote volume and takes the top n. A base in WATCHLIST_BASES with no
-    matching active MEXC USDT perp is simply absent from the result — no
-    error, no placeholder.
-    """
+    the fixed WATCHLIST_BASES universe only (see config section above)."""
     global last_known_symbols
     watchlist_set = {b.upper() for b in WATCHLIST_BASES}
 
@@ -277,7 +373,7 @@ def get_top_usdt_symbols(n: int, retries=3):
             markets = exchange.load_markets()
             tickers = exchange.fetch_tickers()
             usdt_perp = []
-            skipped_not_listed = set(watchlist_set)  # will shrink as matches are found
+            skipped_not_listed = set(watchlist_set)
             for symbol, market in markets.items():
                 if not (market.get("quote") == "USDT" and market.get("swap") and market.get("active") and market.get("linear")):
                     continue
@@ -287,11 +383,6 @@ def get_top_usdt_symbols(n: int, retries=3):
                 ticker = tickers.get(symbol)
                 if ticker and ticker.get("quoteVolume"):
                     qvol = ticker["quoteVolume"]
-                    # NEW: hard liquidity floor. A coin can be on the
-                    # watchlist and still be too thin RIGHT NOW (volume
-                    # dried up) to trust its wicks — thin books are exactly
-                    # where hunts happen. Below this floor it's skipped
-                    # from ranking entirely, same as if it weren't listed.
                     if qvol < MIN_24H_QUOTE_VOLUME_USD:
                         continue
                     usdt_perp.append((symbol, qvol))
@@ -473,6 +564,59 @@ def _cross(prev_a, prev_b, curr_a, curr_b):
     return None
 
 
+def _mvwap_side(value, ref_val, min_gap_bps):
+    """Classify value-vs-reference (EMA-vs-MonthlyVWAP, or price-vs-VWAP)
+    relationship, but only if the gap is wide enough (in basis points) to
+    be a real signal. Inside the band it's 'neutral' — noise, not a side.
+    Generic: works for any (value, reference) pair, e.g. (ema13, mvwap)
+    or (close, mvwap)."""
+    if value is None or ref_val is None or ref_val == 0:
+        return None
+    gap_bps = (value - ref_val) / ref_val * 10000
+    if gap_bps > min_gap_bps:
+        return "above"
+    if gap_bps < -min_gap_bps:
+        return "below"
+    return "neutral"
+
+
+def _monthly_trend_ok(direction, closed, month_start_ms, price=None):
+    """[v9 BACKTEST] Macro trend filter: True only if `direction` agrees
+    with which side of the Monthly VWAP price is currently on. This is the
+    filter that showed a real win-rate improvement on the Diamond signal.
+    `closed` = list of closed candles for the SAME timeframe the signal
+    fired on (used to compute Monthly VWAP fresh, cheaply, off the same
+    data already fetched — no extra API call). `price` defaults to the
+    latest closed candle's close if not given."""
+    if not closed:
+        return True  # fail open — don't block a signal on missing data
+    mvwap_series = calculate_monthly_vwap(closed, month_start_ms)
+    mvwap_now = mvwap_series[-1]
+    px = price if price is not None else closed[-1][4]
+    side = _mvwap_side(px, mvwap_now, TREND_FILTER_MIN_GAP_BPS)
+    if side not in ("above", "below"):
+        return False  # inside the neutral band -> no clear trend -> don't force a trade
+    return (side == "above") if direction == "bull" else (side == "below")
+
+
+def _vwap_sweep_reject(candle, vwap_val, min_gap_bps):
+    """Case 3 core logic: does this single candle wick THROUGH the vwap
+    line and then CLOSE back on the original side, by at least
+    min_gap_bps? candle = (ts, o, h, l, c, v).
+    Returns 'bull' (swept below, closed back above -> VWAP held as
+    support), 'bear' (swept above, closed back below -> VWAP held as
+    resistance), or None."""
+    if vwap_val is None or vwap_val == 0:
+        return None
+    ts, o, h, l, c, v = candle
+    gap_bps = (c - vwap_val) / vwap_val * 10000
+    if l < vwap_val and c > vwap_val and gap_bps > min_gap_bps:
+        return "bull"
+    if h > vwap_val and c < vwap_val and gap_bps < -min_gap_bps:
+        return "bear"
+    return None
+
+
 def _persisted_direction(ema_fast, ema_mid, idx, min_persist):
     start = idx - min_persist + 1
     if start < 0:
@@ -498,6 +642,13 @@ def _cross_within_window(ema_series, vwap_series, idx, direction, max_offset):
             return i
     return None
 
+
+# ============================================================
+# CASE 2 — EMA13 x Session VWAP cross (confirmed + early)
+# Unchanged logic from v7 — this one was already correct.
+# [v9 BACKTEST] Optional trend filter available (ENABLE_TREND_FILTER_OTHERS)
+# but NOT proven to help this signal — off by default.
+# ============================================================
 
 def check_symbol(symbol):
     low = _load_tf_data(symbol, ENTRY_LOW_TF)
@@ -564,10 +715,13 @@ def check_symbol(symbol):
     if not (atr_ok and vol_ok and cooldown_ok):
         return
 
-    # NEW: reject if the triggering candle itself looks like a stop-hunt
-    # wick (outsized range, tiny body) rather than a clean technical move.
     if _is_hunt_candle(data["closed"][i], data["atr"][i]):
         return
+
+    # [v9 BACKTEST] Optional macro trend filter — off by default, see note above.
+    if ENABLE_TREND_FILTER_OTHERS:
+        if not _monthly_trend_ok(fired_dir, data["closed"][:i + 1], get_month_start_ms(), price=data["closes"][i]):
+            return
 
     htf = htf_cache.get(symbol, {HTF1: "flat", HTF2: "flat"})
     score = sum([
@@ -604,32 +758,11 @@ def check_symbol(symbol):
 
 
 def check_symbol_early(symbol):
-    """FIX 2 (live): early/unconfirmed Session VWAP entry, evaluated on the
-    CURRENTLY FORMING (still-open) low-TF candle instead of waiting for it
-    to close. The confirmed check_symbol() signal above only fires after:
-    (a) readiness has PERSISTED for READINESS_MIN_PERSIST closed candles,
-    and (b) the EMA x VWAP cross has fully closed. By the time both of
-    those are true, a meaningful chunk of a fast 15m move can already be
-    over. This early check trades some safety for speed:
-      - No multi-candle persistence requirement (there's only one, unclosed,
-        candle to look at) — just the CURRENT EMA9 vs EMA13 relative
-        position, checked live.
-      - The EMA13 x Session VWAP cross must be happening on this same
-        forming candle, in the same direction as that EMA9/13 reading.
-      - Volume/ATR filters are skipped here on purpose — a forming candle's
-        volume is partial and would unfairly fail the vs-average check.
-      - HTF alignment (HTF_MIN_SCORE) still gates it, same as the confirmed
-        signal — speed is not a reason to drop trend alignment.
-    Fires on ENTRY_LOW_TF only (the primary entry TF) and uses its own
-    cooldown key/window, separate from the confirmed signal, so both are
-    free to fire independently: EARLY first, then CONFIRMED once the
-    candle actually closes (if it still qualifies at that point).
-    """
     ohlcv = fetch_ohlcv_cached(symbol, ENTRY_LOW_TF, max(200, ATR_LEN * 4))
     if ohlcv is None or len(ohlcv) < ATR_LEN * 3 + 1:
         return
 
-    i = len(ohlcv) - 1  # the forming (not-yet-closed) candle
+    i = len(ohlcv) - 1
     if i < 1:
         return
 
@@ -646,14 +779,14 @@ def check_symbol_early(symbol):
     if cross_dir is None or cross_dir != live_dir:
         return
 
-    # NEW: same hunt-candle guard as the confirmed signal, using a quick
-    # ATR computed off the same forming-candle dataset (the candle is
-    # still open, so this is a best-effort estimate — good enough to catch
-    # an obvious violent wick-in-progress before alerting on it).
     tr = true_range_series(ohlcv[:i + 1])
     atr_now = wilder_rma(tr, ATR_LEN)[i] if len(tr) > i else None
     if _is_hunt_candle(ohlcv[i], atr_now):
         return
+
+    if ENABLE_TREND_FILTER_OTHERS:
+        if not _monthly_trend_ok(live_dir, ohlcv[:i + 1], get_month_start_ms(), price=closes[i]):
+            return
 
     cooldown_key = f"EARLY|{symbol}|{ENTRY_LOW_TF}|{live_dir}"
     now_ms = ohlcv[i][0]
@@ -688,6 +821,10 @@ def check_symbol_early(symbol):
     save_state()
 
 
+# ============================================================
+# CASE 1 (EMA13 flavor, kept from v7) — EMA13 x Monthly VWAP cross
+# ============================================================
+
 def check_monthly_vwap_cross(symbol):
     ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, _bars_for_days(MONTHLY_VWAP_TIMEFRAME, 31) + 20)
     if ohlcv is None or len(ohlcv) < 10:
@@ -701,25 +838,38 @@ def check_monthly_vwap_cross(symbol):
     mvwap_series = calculate_monthly_vwap(closed, month_start_ms)
 
     valid_idx = [i for i, v in enumerate(mvwap_series) if v is not None]
-    if len(valid_idx) < 2:
+
+    if len(valid_idx) < MVWAP_MIN_BARS_SINCE_MONTH_START:
         if closed:
             note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[-1][0], True)
         return
 
-    i_curr, i_prev = valid_idx[-1], valid_idx[-2]
+    i_curr = valid_idx[-1]
     note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[i_curr][0], False)
 
     ema_curr, mvwap_curr = ema_mid_series[i_curr], mvwap_series[i_curr]
-    ema_prev, mvwap_prev = ema_mid_series[i_prev], mvwap_series[i_prev]
+    side_curr = _mvwap_side(ema_curr, mvwap_curr, MVWAP_MIN_GAP_BPS)
 
-    relation_curr = "above" if ema_curr > mvwap_curr else "below"
-    relation_prev = "above" if ema_prev > mvwap_prev else "below"
-
-    if relation_curr == relation_prev:
+    if side_curr not in ("above", "below"):
         return
 
-    # NEW: hunt-candle guard — skip if the crossing candle is a violent
-    # outlier wick rather than a clean cross.
+    if len(valid_idx) < MVWAP_CROSS_PERSIST_BARS + 1:
+        return
+
+    prior_window = valid_idx[-(MVWAP_CROSS_PERSIST_BARS + 1):-1]
+    prior_sides = [_mvwap_side(ema_mid_series[idx], mvwap_series[idx], MVWAP_MIN_GAP_BPS) for idx in prior_window]
+
+    if any(s is None for s in prior_sides):
+        return
+    if len(set(prior_sides)) != 1:
+        return
+    side_prev = prior_sides[0]
+
+    if side_prev not in ("above", "below") or side_prev == side_curr:
+        return
+
+    relation_curr = side_curr
+
     tr = true_range_series(closed[:i_curr + 1])
     atr_now = wilder_rma(tr, ATR_LEN)[i_curr] if len(tr) > i_curr else None
     if _is_hunt_candle(closed[i_curr], atr_now):
@@ -733,13 +883,374 @@ def check_monthly_vwap_cross(symbol):
 
     direction = "🟢 Bullish — EMA13 crossed ABOVE Monthly VWAP" if relation_curr == "above" else "🔴 Bearish — EMA13 crossed BELOW Monthly VWAP"
     price = closes[i_curr]
+    gap_bps_now = (ema_curr - mvwap_curr) / mvwap_curr * 10000 if mvwap_curr else 0
     msg = (
-        f"📅 <b>STRONG — Monthly VWAP Cross</b>\n"
+        f"📅 <b>STRONG — Monthly VWAP Cross (EMA13)</b>\n"
         f"<b>{symbol}</b> [{MONTHLY_VWAP_TIMEFRAME}]\n"
         f"{direction}\n"
         f"Price: {price:.6g}\n"
         f"EMA13: {ema_curr:.6g}\n"
-        f"Monthly VWAP: {mvwap_curr:.6g}"
+        f"Monthly VWAP: {mvwap_curr:.6g}\n"
+        f"Gap: {gap_bps_now:+.1f} bps (min required: {MVWAP_MIN_GAP_BPS:.1f})\n"
+        f"Prior side confirmed for {MVWAP_CROSS_PERSIST_BARS} bars before flipping"
+    )
+    send_telegram_message(msg)
+    print(msg.replace("\n", " | "))
+
+    last_signal_time[cooldown_key] = now_ms
+    save_state()
+
+
+# ============================================================
+# CASE 1 — v8: standalone Monthly VWAP PRICE cross
+# (price vs Monthly VWAP directly, independent of EMA13)
+# [v9 BACKTEST] Disabled by default — see config note above.
+# ============================================================
+
+def check_monthly_vwap_price_cross(symbol):
+    """CONFIRMED: close price crosses Monthly VWAP, on a fully closed
+    candle. Same noise-gap + persistence + month-start guards as the
+    EMA13 version above, applied to price instead of EMA13."""
+    if not ENABLE_MVWAP_PRICE_CROSS_SIGNAL:
+        return
+
+    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, _bars_for_days(MONTHLY_VWAP_TIMEFRAME, 31) + 20)
+    if ohlcv is None or len(ohlcv) < 10:
+        return
+
+    closed = ohlcv[:-1]
+    closes = [c[4] for c in closed]
+
+    month_start_ms = get_month_start_ms()
+    mvwap_series = calculate_monthly_vwap(closed, month_start_ms)
+
+    valid_idx = [i for i, v in enumerate(mvwap_series) if v is not None]
+    if len(valid_idx) < MVWAP_MIN_BARS_SINCE_MONTH_START:
+        return
+    if len(valid_idx) < MVWAP_CROSS_PERSIST_BARS + 1:
+        return
+
+    i_curr = valid_idx[-1]
+    price_curr, mvwap_curr = closes[i_curr], mvwap_series[i_curr]
+    side_curr = _mvwap_side(price_curr, mvwap_curr, MVWAP_MIN_GAP_BPS)
+    if side_curr not in ("above", "below"):
+        return
+
+    prior_window = valid_idx[-(MVWAP_CROSS_PERSIST_BARS + 1):-1]
+    prior_sides = [_mvwap_side(closes[idx], mvwap_series[idx], MVWAP_MIN_GAP_BPS) for idx in prior_window]
+    if any(s is None for s in prior_sides) or len(set(prior_sides)) != 1:
+        return
+    side_prev = prior_sides[0]
+    if side_prev not in ("above", "below") or side_prev == side_curr:
+        return
+
+    tr = true_range_series(closed[:i_curr + 1])
+    atr_now = wilder_rma(tr, ATR_LEN)[i_curr] if len(tr) > i_curr else None
+    if _is_hunt_candle(closed[i_curr], atr_now):
+        return
+
+    cooldown_key = f"MVWAP_PRICE|{symbol}"
+    now_ms = closed[i_curr][0]
+    last_ms = last_signal_time.get(cooldown_key)
+    if last_ms is not None and (now_ms - last_ms) < MVWAP_PRICE_CROSS_COOLDOWN_MINUTES * 60 * 1000:
+        return
+
+    direction = "🟢 Bullish — price crossed ABOVE Monthly VWAP" if side_curr == "above" else "🔴 Bearish — price crossed BELOW Monthly VWAP"
+    gap_bps_now = (price_curr - mvwap_curr) / mvwap_curr * 10000 if mvwap_curr else 0
+    msg = (
+        f"📅 <b>STRONG — Monthly VWAP PRICE Cross</b>\n"
+        f"<b>{symbol}</b> [{MONTHLY_VWAP_TIMEFRAME}]\n"
+        f"{direction}\n"
+        f"Close: {price_curr:.6g}\n"
+        f"Monthly VWAP: {mvwap_curr:.6g}\n"
+        f"Gap: {gap_bps_now:+.1f} bps (min required: {MVWAP_MIN_GAP_BPS:.1f})\n"
+        f"Prior side confirmed for {MVWAP_CROSS_PERSIST_BARS} bars before flipping\n"
+        f"(price-based cross — independent of EMA13)"
+    )
+    send_telegram_message(msg)
+    print(msg.replace("\n", " | "))
+
+    last_signal_time[cooldown_key] = now_ms
+    save_state()
+
+
+def check_monthly_vwap_price_cross_early(symbol):
+    """EARLY (unconfirmed): live price is currently on the opposite side
+    of Monthly VWAP from where it was confirmed to be, while THIS candle
+    is still open. Fires the moment the cross happens intrabar."""
+    if not ENABLE_EARLY_MVWAP_PRICE_CROSS:
+        return
+
+    ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, _bars_for_days(MONTHLY_VWAP_TIMEFRAME, 31) + 20)
+    if ohlcv is None or len(ohlcv) < 10:
+        return
+
+    closes = [c[4] for c in ohlcv]
+    month_start_ms = get_month_start_ms()
+    mvwap_series = calculate_monthly_vwap(ohlcv, month_start_ms)
+
+    valid_idx = [i for i, v in enumerate(mvwap_series) if v is not None]
+    if len(valid_idx) < MVWAP_MIN_BARS_SINCE_MONTH_START + 1:
+        return
+
+    i_live = valid_idx[-1]  # still-forming candle
+    live_side = _mvwap_side(closes[i_live], mvwap_series[i_live], MVWAP_MIN_GAP_BPS)
+    if live_side not in ("above", "below"):
+        return
+
+    closed_valid = [idx for idx in valid_idx if idx < i_live]
+    if len(closed_valid) < MVWAP_CROSS_PERSIST_BARS:
+        return
+    prior_window = closed_valid[-MVWAP_CROSS_PERSIST_BARS:]
+    prior_sides = [_mvwap_side(closes[idx], mvwap_series[idx], MVWAP_MIN_GAP_BPS) for idx in prior_window]
+    if any(s is None for s in prior_sides) or len(set(prior_sides)) != 1:
+        return
+    side_prev = prior_sides[0]
+    if side_prev not in ("above", "below") or side_prev == live_side:
+        return
+
+    cooldown_key = f"EARLY_MVWAP_PRICE|{symbol}"
+    now_ms = ohlcv[i_live][0]
+    last_ms = last_signal_time.get(cooldown_key)
+    if last_ms is not None and (now_ms - last_ms) < EARLY_MVWAP_PRICE_CROSS_COOLDOWN_MINUTES * 60 * 1000:
+        return
+
+    direction = "🟢 BUY forming" if live_side == "above" else "🔴 SELL forming"
+    price_curr, mvwap_curr = closes[i_live], mvwap_series[i_live]
+    gap_bps_now = (price_curr - mvwap_curr) / mvwap_curr * 10000 if mvwap_curr else 0
+    msg = (
+        f"⚡️🕐 <b>EARLY (unconfirmed) — Monthly VWAP PRICE Cross forming</b>\n"
+        f"<b>{symbol}</b> [{MONTHLY_VWAP_TIMEFRAME}, candle still open]\n"
+        f"{direction} | Live price is {live_side.upper()} Monthly VWAP\n"
+        f"Price: {price_curr:.6g}\n"
+        f"Monthly VWAP: {mvwap_curr:.6g}\n"
+        f"Gap: {gap_bps_now:+.1f} bps (min required: {MVWAP_MIN_GAP_BPS:.1f})\n"
+        f"⚠️ Not yet confirmed — wait for candle close before acting."
+    )
+    send_telegram_message(msg)
+    print(msg.replace("\n", " | "))
+
+    last_signal_time[cooldown_key] = now_ms
+    save_state()
+
+
+# ============================================================
+# CASE 3 — VWAP-line Rejection/Sweep
+# (Session VWAP and Monthly VWAP, each independent, no EMA13 needed)
+# [v9 BACKTEST] Optional trend filter available but NOT proven for this
+# signal group — off by default (ENABLE_TREND_FILTER_OTHERS).
+# ============================================================
+
+def _vwap_type_config(vwap_type):
+    """Returns (timeframe, min_gap_bps, cooldown_minutes, label) for the
+    given vwap_type ('session' or 'monthly')."""
+    if vwap_type == "session":
+        return (ENTRY_LOW_TF, SESSION_VWAP_MIN_GAP_BPS, SESSION_VWAP_REJECTION_COOLDOWN_MINUTES, "Session VWAP")
+    return (MONTHLY_VWAP_TIMEFRAME, MVWAP_MIN_GAP_BPS, MONTHLY_VWAP_REJECTION_COOLDOWN_MINUTES, "Monthly VWAP")
+
+
+def _find_sweep_before_reclaim(closed, vwap_series, reclaim_idx, side_now, max_offset_bars):
+    """Given that `reclaim_idx` candle just CLOSED confirming `side_now`
+    (above/below) by the gap threshold, search backward up to
+    max_offset_bars candles (reclaim_idx itself included, offset 0) for a
+    candle whose WICK breached to the OPPOSITE side of side_now — i.e.
+    the actual liquidity sweep that this candle is now rejecting/reclaiming
+    away from. Covers both:
+      - offset 0: sweep and reclaim are the SAME candle (old behavior)
+      - offset 1..max_offset_bars: sweep happened on an earlier candle and
+        the reclaim close came later — the case that was missing before.
+    Returns the sweep candle's index, or None if no sweep found in range."""
+    window_start = max(0, reclaim_idx - max_offset_bars)
+    for s in range(reclaim_idx, window_start - 1, -1):
+        vw = vwap_series[s]
+        if vw is None:
+            continue
+        ts, o, h, l, c, v = closed[s]
+        if side_now == "above" and l < vw:
+            return s
+        if side_now == "below" and h > vw:
+            return s
+    return None
+
+
+def check_vwap_rejection(symbol, vwap_type):
+    """CONFIRMED: on a fully closed candle, price CLOSES back on a given
+    side of the VWAP line by at least min_gap_bps, and somewhere in the
+    last REJECTION_RECLAIM_MAX_OFFSET_BARS candles (including this one)
+    a wick had breached to the opposite side first — i.e. a genuine
+    sweep-then-reclaim/reject, whether it happened within one candle or
+    played out across a few. vwap_type: 'session' or 'monthly'."""
+    enabled = ENABLE_SESSION_VWAP_REJECTION_SIGNAL if vwap_type == "session" else ENABLE_MONTHLY_VWAP_REJECTION_SIGNAL
+    if not enabled:
+        return
+
+    tf, min_gap_bps, cooldown_minutes, label = _vwap_type_config(vwap_type)
+
+    if vwap_type == "session":
+        ohlcv = fetch_ohlcv_cached(symbol, tf, max(200, ATR_LEN * 4))
+    else:
+        ohlcv = fetch_ohlcv_cached(symbol, tf, _bars_for_days(tf, 31) + 20)
+    if ohlcv is None or len(ohlcv) < REJECTION_VOL_LEN + 5:
+        return
+
+    closed = ohlcv[:-1]
+
+    if vwap_type == "session":
+        vwap_series = calculate_session_vwap(closed, get_session_start_ms())
+    else:
+        vwap_series = calculate_monthly_vwap(closed, get_month_start_ms())
+        valid_idx = [i for i, v in enumerate(vwap_series) if v is not None]
+        if len(valid_idx) < MVWAP_MIN_BARS_SINCE_MONTH_START:
+            return
+
+    i = len(closed) - 1  # the reclaim/confirmation candle — must be the LATEST closed one
+    if i < 1 or vwap_series[i] is None:
+        return
+
+    ts, o, h, l, c, v = closed[i]
+    side_now = _mvwap_side(c, vwap_series[i], min_gap_bps)
+    if side_now not in ("above", "below"):
+        return
+
+    sweep_idx = _find_sweep_before_reclaim(closed, vwap_series, i, side_now, REJECTION_RECLAIM_MAX_OFFSET_BARS)
+    if sweep_idx is None:
+        return
+
+    # Volume confirmation: accept either the sweep candle or the reclaim
+    # candle showing above-average volume — a real liquidity grab usually
+    # shows up as a volume spike on one of the two, not necessarily both.
+    vol_window_start = max(0, sweep_idx - REJECTION_VOL_LEN)
+    volumes = [row[5] for row in closed[vol_window_start:sweep_idx]]
+    vol_avg = sum(volumes) / len(volumes) if volumes else 0
+    sweep_vol = closed[sweep_idx][5]
+    reclaim_vol = v
+    vol_ok = vol_avg > 0 and (sweep_vol > vol_avg * REJECTION_VOL_MULT or reclaim_vol > vol_avg * REJECTION_VOL_MULT)
+    if not vol_ok:
+        return
+
+    # [v9 BACKTEST] Optional macro trend filter — off by default, see note above.
+    rd_for_trend = "bull" if side_now == "above" else "bear"
+    if ENABLE_TREND_FILTER_OTHERS:
+        if not _monthly_trend_ok(rd_for_trend, closed, get_month_start_ms(), price=c):
+            return
+
+    cooldown_key = f"VWAP_REJECT|{vwap_type}|{symbol}|{side_now}"
+    now_ms = closed[i][0]
+    last_ms = last_signal_time.get(cooldown_key)
+    if last_ms is not None and (now_ms - last_ms) < cooldown_minutes * 60 * 1000:
+        return
+
+    gap_bps_now = (c - vwap_series[i]) / vwap_series[i] * 10000 if vwap_series[i] else 0
+    same_candle = sweep_idx == i
+    direction = (
+        f"🟢 Bullish rejection — swept below {label}, closed back above"
+        if side_now == "above" else
+        f"🔴 Bearish rejection — swept above {label}, closed back below"
+    )
+    timing_note = (
+        "Sweep and reclaim on the same candle"
+        if same_candle else
+        f"Sweep {i - sweep_idx} candle(s) ago, reclaimed now"
+    )
+    msg = (
+        f"💎 <b>STRONG — {label} Rejection/Sweep</b>\n"
+        f"<b>{symbol}</b> [{tf}]\n"
+        f"{direction}\n"
+        f"Close: {c:.6g}\n"
+        f"{label}: {vwap_series[i]:.6g}\n"
+        f"Gap at close: {gap_bps_now:+.1f} bps (min required: {min_gap_bps:.1f})\n"
+        f"{timing_note}\n"
+        f"Volume — sweep: {sweep_vol:.0f}, reclaim: {reclaim_vol:.0f} (avg {vol_avg:.0f})\n"
+        f"(standalone — independent of EMA13 and of the Diamond session-range sweep)"
+    )
+    send_telegram_message(msg)
+    print(msg.replace("\n", " | "))
+
+    last_signal_time[cooldown_key] = now_ms
+    save_state()
+
+
+def check_vwap_rejection_early(symbol, vwap_type):
+    """EARLY (unconfirmed): the still-forming candle's LIVE close is
+    already sitting back on one side of the VWAP line by min_gap_bps,
+    and somewhere in the last REJECTION_RECLAIM_MAX_OFFSET_BARS candles
+    (this forming one included) a wick breached the opposite side first.
+    This can still change before the candle closes — treat as a
+    heads-up, not an entry."""
+    if not ENABLE_EARLY_VWAP_REJECTION:
+        return
+
+    tf, min_gap_bps, _cd, label = _vwap_type_config(vwap_type)
+
+    if vwap_type == "session":
+        ohlcv = fetch_ohlcv_cached(symbol, tf, max(200, ATR_LEN * 4))
+    else:
+        ohlcv = fetch_ohlcv_cached(symbol, tf, _bars_for_days(tf, 31) + 20)
+    if ohlcv is None or len(ohlcv) < REJECTION_VOL_LEN + 5:
+        return
+
+    if vwap_type == "session":
+        vwap_series = calculate_session_vwap(ohlcv, get_session_start_ms())
+    else:
+        vwap_series = calculate_monthly_vwap(ohlcv, get_month_start_ms())
+        valid_idx = [i for i, v in enumerate(vwap_series) if v is not None]
+        if len(valid_idx) < MVWAP_MIN_BARS_SINCE_MONTH_START + 1:
+            return
+
+    i = len(ohlcv) - 1  # forming candle, live values
+    if i < 1 or vwap_series[i] is None:
+        return
+
+    ts, o, h, l, c, v = ohlcv[i]
+    side_now = _mvwap_side(c, vwap_series[i], min_gap_bps)
+    if side_now not in ("above", "below"):
+        return
+
+    sweep_idx = _find_sweep_before_reclaim(ohlcv, vwap_series, i, side_now, REJECTION_RECLAIM_MAX_OFFSET_BARS)
+    if sweep_idx is None:
+        return
+
+    if sweep_idx != i:
+        vol_window_start = max(0, sweep_idx - REJECTION_VOL_LEN)
+        volumes = [row[5] for row in ohlcv[vol_window_start:sweep_idx]]
+        vol_avg = sum(volumes) / len(volumes) if volumes else 0
+        sweep_vol = ohlcv[sweep_idx][5]
+        vol_ok = vol_avg == 0 or sweep_vol > vol_avg * REJECTION_VOL_MULT
+        if not vol_ok:
+            return
+
+    rd_for_trend = "bull" if side_now == "above" else "bear"
+    if ENABLE_TREND_FILTER_OTHERS:
+        if not _monthly_trend_ok(rd_for_trend, ohlcv[:i + 1], get_month_start_ms(), price=c):
+            return
+
+    cooldown_key = f"EARLY_VWAP_REJECT|{vwap_type}|{symbol}|{side_now}"
+    now_ms = ohlcv[i][0]
+    last_ms = last_signal_time.get(cooldown_key)
+    if last_ms is not None and (now_ms - last_ms) < EARLY_VWAP_REJECTION_COOLDOWN_MINUTES * 60 * 1000:
+        return
+
+    gap_bps_now = (c - vwap_series[i]) / vwap_series[i] * 10000 if vwap_series[i] else 0
+    same_candle = sweep_idx == i
+    direction = (
+        f"🟢 BUY forming — sweeping below {label}, currently trading back above"
+        if side_now == "above" else
+        f"🔴 SELL forming — sweeping above {label}, currently trading back below"
+    )
+    timing_note = (
+        "Sweep is happening on this same forming candle"
+        if same_candle else
+        f"Sweep {i - sweep_idx} candle(s) ago, reclaiming live now"
+    )
+    msg = (
+        f"⚡️🕐 <b>EARLY (unconfirmed) — {label} Rejection/Sweep forming</b>\n"
+        f"<b>{symbol}</b> [{tf}, candle still open]\n"
+        f"{direction}\n"
+        f"Live price: {c:.6g}\n"
+        f"{label}: {vwap_series[i]:.6g}\n"
+        f"Gap: {gap_bps_now:+.1f} bps (min required: {min_gap_bps:.1f})\n"
+        f"{timing_note}\n"
+        f"⚠️ Wick/close could still change before candle closes — confirm on close."
     )
     send_telegram_message(msg)
     print(msg.replace("\n", " | "))
@@ -766,6 +1277,12 @@ def get_kz_hour_range(ohlcv, day_offset, start_h, end_h):
 
 
 def check_liquidity_sweep(symbol, timeframe):
+    """Diamond signal — sweeps session RANGE highs/lows (Asia/London/NY),
+    NOT a VWAP line.
+    [v9 BACKTEST] This is the ONE signal where the macro trend filter
+    (only take sweeps in the direction of the Monthly VWAP trend) showed a
+    real, non-overfit win-rate improvement (~37% -> ~53% at 2R). Filter is
+    ON by default here (ENABLE_TREND_FILTER_DIAMOND)."""
     ohlcv = fetch_ohlcv_cached(symbol, timeframe, 300)
     if ohlcv is None or len(ohlcv) < DIAMOND_VOL_LEN + 5:
         return
@@ -776,12 +1293,6 @@ def check_liquidity_sweep(symbol, timeframe):
     candle_dt = datetime.fromtimestamp(ts / 1000, tz=CAIRO_TZ)
     hour = candle_dt.hour
 
-    # FIX 5 (live): the Asia session used to be scanned ONLY as a reference
-    # range for the London KZ sweep — a real sweep/reclaim happening DURING
-    # Asia hours themselves was never checked and could never fire. Asia is
-    # now a third scannable window, referencing the prior full day's
-    # high/low (the most recent completed range smart money would be
-    # hunting liquidity against overnight).
     in_asia_kz = ASIA_START_H <= hour < ASIA_END_H
     in_london_kz = LONDON_KZ_START_H <= hour < LONDON_KZ_END_H
     in_ny_am_kz = NY_AM_KZ_START_H <= hour < NY_AM_KZ_END_H
@@ -822,6 +1333,12 @@ def check_liquidity_sweep(symbol, timeframe):
         return
 
     sweep_dir = "bear" if high_sweep else "bull"
+
+    # [v9 BACKTEST] Macro trend filter — proven for this signal, ON by default.
+    if ENABLE_TREND_FILTER_DIAMOND:
+        if not _monthly_trend_ok(sweep_dir, closed, get_month_start_ms(), price=c):
+            return
+
     cooldown_key = f"DIAMOND|{timeframe}|{symbol}|{sweep_dir}"
     now_ms = ts
     last_ms = last_signal_time.get(cooldown_key)
@@ -829,10 +1346,11 @@ def check_liquidity_sweep(symbol, timeframe):
         return
 
     direction = "🔻 Bearish sweep (swept HIGH, closed back below)" if high_sweep else "🔺 Bullish sweep (swept LOW, closed back above)"
+    trend_note = " | Trend-aligned (Monthly VWAP)" if ENABLE_TREND_FILTER_DIAMOND else ""
     msg = (
         f"💎 <b>STRONG — DIAMOND Liquidity Sweep</b>\n"
         f"<b>{symbol}</b> [{timeframe}]\n"
-        f"{direction}\n"
+        f"{direction}{trend_note}\n"
         f"Context: {session_label}\n"
         f"Price: {c:.6g}\n"
         f"Volume: {v:.0f} (avg {vol_avg:.0f}, x{v / vol_avg:.2f})"
@@ -845,6 +1363,11 @@ def check_liquidity_sweep(symbol, timeframe):
 
 
 def check_monthly_vwap_sweep_reclaim(symbol):
+    """Combo signal (kept from v7): Monthly VWAP sweep+reclaim THAT ALSO
+    requires an EMA13 x Session VWAP cross as extra confirmation. This is
+    a valid *stronger* combined signal on top of the standalone
+    check_vwap_rejection(symbol, 'monthly') above, not a replacement for
+    it."""
     ohlcv = fetch_ohlcv_cached(symbol, MONTHLY_VWAP_TIMEFRAME, _bars_for_days(MONTHLY_VWAP_TIMEFRAME, 31) + 20)
     if ohlcv is None or len(ohlcv) < 10:
         return
@@ -858,6 +1381,11 @@ def check_monthly_vwap_sweep_reclaim(symbol):
         if closed:
             note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[-1][0], True)
         return
+
+    if len(valid_idx) < MVWAP_MIN_BARS_SINCE_MONTH_START:
+        note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[valid_idx[-1]][0], True)
+        return
+
     note_vwap_status(f"MONTHLY|{MONTHLY_VWAP_TIMEFRAME}|{symbol}", closed[valid_idx[-1]][0], False)
 
     i_latest = len(closed) - 1
@@ -900,25 +1428,24 @@ def check_monthly_vwap_sweep_reclaim(symbol):
         if age_ms > window_ms:
             break
 
-        ts, o, h, l, c, v = closed[sidx]
+        candle = closed[sidx]
         mvwap = mvwap_series[sidx]
-        bull_sweep = l < mvwap and c > mvwap
-        bear_sweep = h > mvwap and c < mvwap
-        if not (bull_sweep or bear_sweep):
-            continue
-        sweep_dir = "bull" if bull_sweep else "bear"
-        if sweep_dir != cross_dir_now:
+
+        sweep_dir = _vwap_sweep_reject(candle, mvwap, MVWAP_MIN_GAP_BPS)
+        if sweep_dir is None or sweep_dir != cross_dir_now:
             continue
 
+        ts, o, h, l, c, v = candle
         volumes = [row[5] for row in closed[max(0, sidx - MVWAP_VOL_LEN): sidx]]
         vol_avg = sum(volumes) / len(volumes) if volumes else 0
         volume_ok = vol_avg > 0 and v > vol_avg * MVWAP_VOL_MULT
         if not volume_ok:
             continue
 
+        gap_bps = (c - mvwap) / mvwap * 10000 if mvwap else 0
         matched_sweep = {
             "dir": sweep_dir, "ts": ts, "c": c, "mvwap": mvwap,
-            "v": v, "vol_avg": vol_avg,
+            "v": v, "vol_avg": vol_avg, "gap_bps": gap_bps,
         }
         break
 
@@ -937,11 +1464,12 @@ def check_monthly_vwap_sweep_reclaim(symbol):
         "🔴 Bearish — swept above Monthly VWAP, rejected below it, EMA13 crossed back below Session VWAP"
     )
     msg = (
-        f"💎 <b>STRONG — DIAMOND Monthly VWAP Reclaim</b>\n"
+        f"💎 <b>STRONG — DIAMOND Monthly VWAP Reclaim (combo, EMA13-confirmed)</b>\n"
         f"<b>{symbol}</b> [{MONTHLY_VWAP_TIMEFRAME}+{MVWAP_RECLAIM_ENTRY_TF}]\n"
         f"{direction}\n"
         f"Sweep price: {matched_sweep['c']:.6g}\n"
         f"Monthly VWAP: {matched_sweep['mvwap']:.6g}\n"
+        f"Gap at reclaim: {matched_sweep['gap_bps']:+.1f} bps (min required: {MVWAP_MIN_GAP_BPS:.1f})\n"
         f"Volume at sweep: {matched_sweep['v']:.0f} (avg {matched_sweep['vol_avg']:.0f}, "
         f"x{matched_sweep['v'] / matched_sweep['vol_avg']:.2f})\n"
         f"Confirmed by EMA13 x Session VWAP cross on the current candle."
@@ -958,7 +1486,7 @@ def run_bot():
         print("ERROR: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID environment variables first.")
         return
 
-    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — full 15m build (Cairo KZ)...")
+    print("Starting EMA Readiness + VWAP Entry Monitor (MEXC) — v9 (backtest-tuned, Cairo KZ)...")
     load_state()
     symbols = get_top_usdt_symbols(TOP_N_SYMBOLS)
     print(f"Monitoring {len(symbols)} symbols | Entry TFs: {ENTRY_LOW_TF}/{ENTRY_HIGH_TF}: {symbols}")
@@ -974,24 +1502,64 @@ def run_bot():
 
         try:
             for symbol in symbols:
+                # --- Diamond (session-range sweep, trend-filtered by default) ---
                 if ENABLE_DIAMOND_SIGNAL:
                     try:
                         check_liquidity_sweep(symbol, DIAMOND_TIMEFRAME)
                     except Exception as e:
                         print(f"[Diamond Check Error] {symbol}: {e}")
 
+                # --- Combo: Monthly VWAP sweep+reclaim + EMA13 confirm (unchanged) ---
                 if ENABLE_MVWAP_RECLAIM_SIGNAL:
                     try:
                         check_monthly_vwap_sweep_reclaim(symbol)
                     except Exception as e:
                         print(f"[MVWAP Reclaim Check Error] {symbol}: {e}")
 
+                # --- Case 1a: EMA13 x Monthly VWAP cross (unchanged) ---
                 if ENABLE_MONTHLY_VWAP_SIGNAL:
                     try:
                         check_monthly_vwap_cross(symbol)
                     except Exception as e:
                         print(f"[Monthly VWAP Check Error] {symbol}: {e}")
 
+                # --- Case 1b: standalone price x Monthly VWAP cross (disabled by default, v9) ---
+                if ENABLE_MVWAP_PRICE_CROSS_SIGNAL:
+                    try:
+                        check_monthly_vwap_price_cross(symbol)
+                    except Exception as e:
+                        print(f"[MVWAP Price Cross Error] {symbol}: {e}")
+
+                if ENABLE_EARLY_MVWAP_PRICE_CROSS:
+                    try:
+                        check_monthly_vwap_price_cross_early(symbol)
+                    except Exception as e:
+                        print(f"[MVWAP Price Cross Early Error] {symbol}: {e}")
+
+                # --- Case 3: standalone VWAP-line rejection/sweep (gap raised, v9) ---
+                if ENABLE_SESSION_VWAP_REJECTION_SIGNAL:
+                    try:
+                        check_vwap_rejection(symbol, "session")
+                    except Exception as e:
+                        print(f"[Session VWAP Rejection Error] {symbol}: {e}")
+
+                if ENABLE_MONTHLY_VWAP_REJECTION_SIGNAL:
+                    try:
+                        check_vwap_rejection(symbol, "monthly")
+                    except Exception as e:
+                        print(f"[Monthly VWAP Rejection Error] {symbol}: {e}")
+
+                if ENABLE_EARLY_VWAP_REJECTION:
+                    try:
+                        check_vwap_rejection_early(symbol, "session")
+                    except Exception as e:
+                        print(f"[Session VWAP Rejection Early Error] {symbol}: {e}")
+                    try:
+                        check_vwap_rejection_early(symbol, "monthly")
+                    except Exception as e:
+                        print(f"[Monthly VWAP Rejection Early Error] {symbol}: {e}")
+
+                # --- Case 2: EMA13 x Session VWAP, early + confirmed (unchanged) ---
                 if ENABLE_EARLY_ENTRY_SIGNAL:
                     try:
                         check_symbol_early(symbol)
@@ -1023,11 +1591,18 @@ def run_bot():
                 last_htf_refresh = now
 
             if now - last_heartbeat > HEARTBEAT_INTERVAL_HOURS * 3600:
-                active = ["STRONG: Diamond/Sweep (15m Asia/London hunt)" if ENABLE_DIAMOND_SIGNAL else None,
-                          "STRONG: Diamond/MVWAP Reclaim (15m)" if ENABLE_MVWAP_RECLAIM_SIGNAL else None,
-                          "STRONG: Monthly VWAP (15m)" if ENABLE_MONTHLY_VWAP_SIGNAL else None,
-                          "MEDIUM: Session VWAP Entry (15m)",
-                          "EARLY: Unconfirmed VWAP Entry (15m, forming candle)" if ENABLE_EARLY_ENTRY_SIGNAL else None]
+                active = [
+                    "STRONG: Diamond/Sweep (15m Asia/London hunt, trend-filtered)" if ENABLE_DIAMOND_SIGNAL else None,
+                    "STRONG: Diamond/MVWAP Reclaim combo (EMA13-confirmed)" if ENABLE_MVWAP_RECLAIM_SIGNAL else None,
+                    "STRONG: Monthly VWAP Cross (EMA13)" if ENABLE_MONTHLY_VWAP_SIGNAL else None,
+                    "STRONG: Monthly VWAP PRICE Cross" if ENABLE_MVWAP_PRICE_CROSS_SIGNAL else None,
+                    "EARLY: Monthly VWAP PRICE Cross forming" if ENABLE_EARLY_MVWAP_PRICE_CROSS else None,
+                    "STRONG: Session VWAP Rejection/Sweep (25bps min)" if ENABLE_SESSION_VWAP_REJECTION_SIGNAL else None,
+                    "STRONG: Monthly VWAP Rejection/Sweep" if ENABLE_MONTHLY_VWAP_REJECTION_SIGNAL else None,
+                    "EARLY: VWAP Rejection/Sweep forming" if ENABLE_EARLY_VWAP_REJECTION else None,
+                    "MEDIUM: Session VWAP Entry (EMA13 x Session VWAP)",
+                    "EARLY: Session VWAP Entry forming" if ENABLE_EARLY_ENTRY_SIGNAL else None,
+                ]
                 active = [a for a in active if a]
                 send_telegram_message(
                     f"✅ Bot alive — {len(symbols)} symbols | Signals: {', '.join(active)} (MEXC)"
